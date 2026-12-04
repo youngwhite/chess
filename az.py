@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 from archive import Archive, compact_moves
 from elo import Ladder, arena_main
+from infer import server_main
 from mcts import worker_main
 from model import encode_batch
 from trainer import DEFAULT_CFG, Trainer
@@ -269,9 +270,23 @@ class AZTrainer(Trainer):
         self.procs.append(p)
         if self.iteration > 0 and len(self.ladder.available()) <= 1:
             self.elo_snapshot()     # 第一次启用天梯：马上给当前网络定个分
+        infer_qs = [None] * self.cfg["workers"]
+        if self.cfg.get("worker_device") == "server":   # 集中 GPU 推理服务（infer.py）
+            nw, ns = self.cfg["workers"], max(1, self.cfg.get("infer_servers", 1))
+            req_qs = [self.ctx.Queue() for _ in range(ns)]
+            resp_qs = [self.ctx.Queue() for _ in range(nw)]
+            for k in range(ns):   # 开几个服务进程，让 GPU 同时有几批在算
+                n_clients = len(range(k, nw, ns))
+                p = self.ctx.Process(target=server_main, daemon=True,
+                                     args=(self.cfg, self.weights_path, req_qs[k], resp_qs, self.stop_ev, n_clients))
+                p.start()
+                self.procs.append(p)
+            infer_qs = [(req_qs[w % ns], resp_qs[w]) for w in range(nw)]
+            self.infer_queues = (req_qs, resp_qs)   # 父进程必须持有引用，否则子进程启动前队列就被回收了
         for wid in range(self.cfg["workers"]):
             p = self.ctx.Process(target=worker_main, daemon=True,
-                                 args=(wid, self.cfg, self.weights_path, self.q, self.running, self.stop_ev))
+                                 args=(wid, self.cfg, self.weights_path, self.q, self.running, self.stop_ev,
+                                       infer_qs[wid]))
             p.start()
             self.procs.append(p)
 

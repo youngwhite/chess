@@ -67,8 +67,10 @@ class Slot:
 
 
 class SelfPlay:
-    def __init__(self, nets, cfg, n_slots, gid_prefix, refill=True):
+    def __init__(self, nets, cfg, n_slots, gid_prefix, refill=True, infer=None):
         self.nets = nets
+        self.infer = infer     # 不为 None 时，网络评估交给集中推理服务（infer.py）
+        self.device = next(nets[RED].parameters()).device if nets else None
         self.cfg = cfg
         self.refill = refill   # False：每个位置只下一盘（评测用，避免只统计先结束的短对局）
         self.slots = [Slot(cfg) for _ in range(n_slots)]
@@ -83,10 +85,12 @@ class SelfPlay:
     # -------------------------------------------------------------- 网络评估
     def evaluate(self, owner, games):
         """用 owner 方的网络评估一批局面，返回 [(legal_moves, priors)], values。"""
+        if self.infer is not None:
+            return self.infer(owner, games)
         obs = np.stack([encode(g, side_plane=True) for g in games])
         with torch.no_grad():
-            logits, v = self.nets[owner](torch.from_numpy(obs))
-        logits = logits.numpy()
+            logits, v = self.nets[owner](torch.from_numpy(obs).to(self.device))
+        logits, v = logits.cpu().numpy(), v.cpu()
         out = []
         for k, g in enumerate(games):
             legal = np.array(g.legal_moves(), np.int64)
@@ -293,15 +297,24 @@ def load_weights(nets, path, current):
     return st.st_mtime
 
 
-def worker_main(wid, cfg, weights_path, out_q, run_ev, stop_ev):
+def worker_main(wid, cfg, weights_path, out_q, run_ev, stop_ev, infer_qs=None):
     torch.set_num_threads(1)
     seed = (os.getpid() * 7919 + int(time.time())) % (2 ** 31)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    nets = {sd: Net(cfg["channels"], cfg["blocks"], in_planes=17, value_tanh=True).eval() for sd in (RED, BLACK)}
-    mtime = load_weights(nets, weights_path, None)
-    sp = SelfPlay(nets, cfg, cfg["slots_per_worker"], f"w{wid}")
+    if infer_qs is not None:   # 集中推理：本进程不持有网络，只跑搜索
+        from infer import InferClient
+        nets, infer = None, InferClient(wid, infer_qs[0], infer_qs[1], stop_ev)
+    else:
+        infer = None
+        dev = torch.device(cfg.get("worker_device", "cpu"))
+        if dev.type == "cuda":   # 统一内存的机器上一定要给每个进程设显存上限
+            torch.cuda.set_per_process_memory_fraction(cfg.get("worker_mem_frac", 0.02))
+        nets = {sd: Net(cfg["channels"], cfg["blocks"], in_planes=17, value_tanh=True).to(dev).eval()
+                for sd in (RED, BLACK)}
+    mtime = load_weights(nets, weights_path, None) if nets else None
+    sp = SelfPlay(nets, cfg, cfg["slots_per_worker"], f"w{wid}", infer=infer)
     last_live = 0.0
     cfg_path = os.path.join(os.path.dirname(weights_path), "live_cfg.json")
     cfg_mtime = None
@@ -315,7 +328,8 @@ def worker_main(wid, cfg, weights_path, out_q, run_ev, stop_ev):
                 out_q.put(("discard", wid, n))
             run_ev.wait(0.5)
             continue
-        mtime = load_weights(nets, weights_path, mtime)
+        if nets:
+            mtime = load_weights(nets, weights_path, mtime)
         try:   # 网页上调的参数（例如模拟次数）会写进 live_cfg.json
             cm = os.stat(cfg_path).st_mtime
             if cm != cfg_mtime:
