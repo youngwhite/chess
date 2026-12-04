@@ -275,12 +275,17 @@ class AZTrainer(Trainer):
             nw, ns = self.cfg["workers"], max(1, self.cfg.get("infer_servers", 1))
             req_qs = [self.ctx.Queue() for _ in range(ns)]
             resp_qs = [self.ctx.Queue() for _ in range(nw)]
-            for k in range(ns):   # 开几个服务进程，让 GPU 同时有几批在算
+            in_thread = self.cfg.get("infer_thread", True) and self.device.type == "cuda"
+            for k in range(ns):   # 开几个服务，让 GPU 同时有几批在算
                 n_clients = len(range(k, nw, ns))
-                p = self.ctx.Process(target=server_main, daemon=True,
-                                     args=(self.cfg, self.weights_path, req_qs[k], resp_qs, self.stop_ev, n_clients))
-                p.start()
-                self.procs.append(p)
+                args = (self.cfg, self.weights_path, req_qs[k], resp_qs, self.stop_ev, n_clients)
+                if in_thread:   # 主进程里的线程：和训练共用一个 CUDA 上下文，GPU 上不用跨进程轮流
+                    import threading
+                    threading.Thread(target=server_main, args=args + (True,), daemon=True).start()
+                else:
+                    p = self.ctx.Process(target=server_main, daemon=True, args=args)
+                    p.start()
+                    self.procs.append(p)
             infer_qs = [(req_qs[w % ns], resp_qs[w]) for w in range(nw)]
             self.infer_queues = (req_qs, resp_qs)   # 父进程必须持有引用，否则子进程启动前队列就被回收了
         for wid in range(self.cfg["workers"]):
@@ -394,37 +399,49 @@ class AZTrainer(Trainer):
         return sum(p for _, p in list(self.speed)[1:]) / max(span, 1e-6)
 
     # -------------------------------------------------------------- 训练
+    def _make_batch(self, side, n):
+        """在 CPU 上只准备紧凑数组（局面编码 + 稀疏的策略目标），稠密矩阵到 GPU 上再展开。"""
+        cfg = self.cfg
+        batch = self.replay.sample(n)
+        boards = np.stack([b[0] for b in batch])
+        sides = np.array([b[1] for b in batch])
+        x = encode_batch(boards, sides, np.array([b[2] for b in batch], np.float32),
+                         np.array([b[3] for b in batch], np.float32), cfg["max_plies"], cfg["no_capture"])
+        own = sides == side
+        has_pi = np.array([b[5] is not None for b in batch])
+        # 快速推演的步：推得太浅，不拿来学自己的策略（价值照学）
+        w = np.where(own, np.where(has_pi, 1.0, 0.0), cfg["opp_weight"]).astype(np.float32)
+        counts = np.array([len(b[4]) for b in batch])
+        rows = np.repeat(np.arange(n), counts)
+        moves = np.concatenate([b[4] for b in batch]).astype(np.int64)
+        # 自己走的局面：目标 = 搜索访问分布；对手走的局面：目标 = 对手实际走的那步（one-hot）
+        tv = np.concatenate([b[5] if (o and b[5] is not None) else np.zeros(len(b[4]), np.float32)
+                             for b, o in zip(batch, own)]).astype(np.float32)
+        opp = np.flatnonzero(~own)
+        opp_act = np.array([batch[k][6] for k in opp], np.int64)
+        z = np.array([b[7] for b in batch], np.float32)
+        return x, own, w, rows, moves, tv, opp, opp_act, z
+
     def train_agent(self, side, steps):
         cfg, dev = self.cfg, self.device
         agent = self.agents[side]
         agent.net.train()
-        stats = collections.defaultdict(list)
+        stats = collections.defaultdict(list)    # 每步的统计留在 GPU 上，最后一次性取回（避免每步同步）
+        nan = torch.tensor(float("nan"), device=dev)
         for _ in range(steps):
-            batch = self.replay.sample(cfg["batch"])
-            boards = np.stack([b[0] for b in batch])
-            sides = np.array([b[1] for b in batch])
-            x = encode_batch(boards, sides, np.array([b[2] for b in batch], np.float32),
-                             np.array([b[3] for b in batch], np.float32), cfg["max_plies"], cfg["no_capture"])
-            target = np.zeros((len(batch), N_ACTIONS), np.float32)
-            legal = np.zeros((len(batch), N_ACTIONS), bool)
-            own = sides == side
-            w = np.where(own, 1.0, cfg["opp_weight"]).astype(np.float32)
-            for k, b in enumerate(batch):
-                legal[k, b[4]] = True
-                if own[k]:
-                    if b[5] is None:        # 快速推演的步：推得太浅，不拿来学自己的策略（价值照学）
-                        w[k] = 0.0
-                    else:
-                        target[k, b[4]] = b[5]
-                else:
-                    target[k, b[6]] = 1.0
-            z = np.array([b[7] for b in batch], np.float32)
-
-            xt = torch.from_numpy(x).to(dev)
-            tt = torch.from_numpy(target).to(dev)
-            wt = torch.from_numpy(w).to(dev)
-            zt = torch.from_numpy(z).to(dev)
-            lt = torch.from_numpy(legal).to(dev)
+            x, own, w, rows, moves, tv, opp, opp_act, z = self._make_batch(side, cfg["batch"])
+            n = len(z)
+            xt = torch.from_numpy(x).to(dev, non_blocking=True)
+            rt = torch.from_numpy(rows).to(dev, non_blocking=True)
+            mt = torch.from_numpy(moves).to(dev, non_blocking=True)
+            lt = torch.zeros((n, N_ACTIONS), dtype=torch.bool, device=dev)
+            lt[rt, mt] = True
+            tt = torch.zeros((n, N_ACTIONS), device=dev)
+            tt[rt, mt] = torch.from_numpy(tv).to(dev, non_blocking=True)
+            if len(opp):
+                tt[torch.from_numpy(opp).to(dev), torch.from_numpy(opp_act).to(dev)] = 1.0
+            wt = torch.from_numpy(w).to(dev, non_blocking=True)
+            zt = torch.from_numpy(z).to(dev, non_blocking=True)
             logits, v = agent.net(xt)
             masked = logits.masked_fill(~lt, -1e9)
             logp = F.log_softmax(masked, -1)
@@ -436,19 +453,23 @@ class AZTrainer(Trainer):
             torch.nn.utils.clip_grad_norm_(agent.net.parameters(), 2.0)
             agent.opt.step()
             with torch.no_grad():
-                ot = torch.from_numpy(own).to(dev)
+                ot = torch.from_numpy(own).to(dev) & (wt > 0)   # 统计熵、一致率时只看有策略目标的局面
                 ent = -(logp.exp() * logp).sum(-1)
                 agree = (masked.argmax(-1) == tt.argmax(-1)).float()
-                stats["policy_loss"].append(pl.item())
-                stats["value_loss"].append(vl.item())
-                ot = ot & (wt > 0)             # 统计熵、一致率时只看有策略目标的局面
-                if ot.any():
-                    stats["entropy"].append(ent[ot].mean().item())
-                    stats["agree"].append(agree[ot].mean().item())
-                if (~ot).any():
-                    stats["opp_agree"].append(agree[~ot].mean().item())
+                stats["policy_loss"].append(pl.detach())
+                stats["value_loss"].append(vl.detach())
+                no = ot.sum()
+                stats["entropy"].append(torch.where(no > 0, (ent * ot).sum() / no.clamp(min=1), nan))
+                stats["agree"].append(torch.where(no > 0, (agree * ot).sum() / no.clamp(min=1), nan))
+                nn_ = (~ot).sum()
+                stats["opp_agree"].append(torch.where(nn_ > 0, (agree * ~ot).sum() / nn_.clamp(min=1), nan))
         agent.net.eval()
-        out = {k: float(np.mean(v)) for k, v in stats.items()}
+        out = {}
+        for k, vals in stats.items():
+            a = torch.stack(vals).float().cpu().numpy()
+            a = a[~np.isnan(a)]
+            if len(a):
+                out[k] = float(a.mean())
         out["samples"] = steps * cfg["batch"]
         return out
 

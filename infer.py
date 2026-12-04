@@ -53,6 +53,14 @@ class InferClient:
         return out, vals.tolist()
 
 
+class _nullctx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
 def _seg_softmax(x, counts):
     starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
     mx = np.maximum.reduceat(x, starts)
@@ -61,12 +69,20 @@ def _seg_softmax(x, counts):
     return (e / np.repeat(s, counts)).astype(np.float32)
 
 
-def server_main(cfg, weights_path, req_q, resp_qs, stop_ev, n_clients=None):
-    """resp_qs: 全部 worker 的回复队列（按 wid 索引）；n_clients: 本服务负责的 worker 数。"""
-    torch.set_num_threads(2)
+def server_main(cfg, weights_path, req_q, resp_qs, stop_ev, n_clients=None, in_thread=False):
+    """resp_qs: 全部 worker 的回复队列（按 wid 索引）；n_clients: 本服务负责的 worker 数。
+
+    可以作为独立进程运行，也可以作为主进程里的线程运行（in_thread=True）。
+
+    作为线程时和训练共用同一个 CUDA 上下文，用自己的 CUDA 流，GPU 上两边的计算可以重叠；
+    独立进程则要和训练进程轮流使用 GPU（时间片切换），互相拖慢。
+    """
     dev = torch.device(cfg.get("infer_device", "cuda"))
-    if dev.type == "cuda":   # 统一内存的机器上一定要设显存上限
-        torch.cuda.set_per_process_memory_fraction(cfg.get("infer_mem_frac", 0.05))
+    if not in_thread:
+        torch.set_num_threads(2)
+        if dev.type == "cuda":   # 统一内存的机器上一定要设显存上限
+            torch.cuda.set_per_process_memory_fraction(cfg.get("infer_mem_frac", 0.05))
+    stream = torch.cuda.Stream(dev) if dev.type == "cuda" else None
     from mcts import load_weights
     # bf16 权重 + channels_last：这台机器上前向快 2 倍多，先验概率误差 ~1e-3，对搜索无影响
     half = dev.type == "cuda" and cfg.get("infer_bf16", True)
@@ -105,7 +121,7 @@ def server_main(cfg, weights_path, req_q, resp_qs, stop_ev, n_clients=None):
             counts = np.concatenate([r[7] for r in grp])
             x = torch.from_numpy(encode_batch(boards, sides, plies, nocaps, max_plies, nc_limit))
             rows = np.repeat(np.arange(len(counts)), counts)
-            with torch.no_grad():
+            with torch.no_grad(), torch.cuda.stream(stream) if stream is not None else _nullctx():
                 logits, v = nets[owner](x.to(dev, non_blocking=True).to(dtype).contiguous(memory_format=fmt))
                 g = logits[torch.from_numpy(rows).to(dev), torch.from_numpy(moves.astype(np.int64)).to(dev)]
                 g, v = g.float().cpu().numpy(), v.float().cpu().numpy()

@@ -58,7 +58,9 @@ class Agent:
         sp = cfg.get("side_plane", False)
         self.net = Net(cfg["channels"], cfg["blocks"], in_planes=17 if sp else 16,
                        value_tanh=cfg.get("value_tanh", False)).to(device)
-        self.opt = torch.optim.Adam(self.net.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.0))
+        # CUDA 上用 fused Adam：非 fused 版本每步对每个参数做一次 GPU 同步，训练慢一倍多
+        self.opt = torch.optim.Adam(self.net.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.0),
+                                    fused=device.type == "cuda")
 
     def masked_logp(self, logits, legals):
         mask = torch.full_like(logits, -1e9)

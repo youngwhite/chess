@@ -383,6 +383,7 @@ def main():
     ap.add_argument("--device", default="auto")
     ap.add_argument("--worker-device", default=None, help="自我对弈的推理方式：cpu（默认）、cuda（每个进程各用 GPU）或 server（集中 GPU 推理服务）")
     ap.add_argument("--infer-servers", type=int, default=None, help="--worker-device server 时开几个推理服务进程（默认 1）")
+    ap.add_argument("--infer-process", action="store_true", help="推理服务用独立进程（默认是主进程里的线程，和训练共用 CUDA 上下文）")
     ap.add_argument("--slots", type=int, default=None, help="每个自我对弈进程同时下几盘（GPU 推理时调大，例如 64）")
     ap.add_argument("--n-envs", type=int, default=64, help="PPO 每轮并行对局数")
     ap.add_argument("--shaping", type=float, default=None, help="吃子奖励系数，0 表示只看胜负")
@@ -398,6 +399,8 @@ def main():
         cfg["worker_device"] = args.worker_device
     if args.infer_servers is not None:
         cfg["infer_servers"] = args.infer_servers
+    if args.infer_process:
+        cfg["infer_thread"] = False
     if args.slots is not None:
         cfg["slots_per_worker"] = args.slots
     if args.shaping is not None:
