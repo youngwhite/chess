@@ -54,6 +54,7 @@ AZ_CFG = dict(
     freeze_red=False,        # 冻结：该方只下棋、不学习
     freeze_black=False,
     elo_every=20,            # 每多少轮做一次 Elo 天梯测试
+    elo_arenas=2,            # 天梯竞技场进程数
     elo_sims=32,             # 天梯对局每步模拟次数
     elo_games=8,             # 每个对手、每种执色下几盘（一个对手共 16 盘）
     elo_opponents=3,         # 每次和几个历史快照对战
@@ -81,6 +82,7 @@ LIVE_PARAMS = {
     "human_repeat": (int, 1, 32, "人机对局在回放池里的份数"),
     "freeze_red": (bool, None, None, "冻结 AI 棋手 A（执红）的学习：只下棋不学习"),
     "freeze_black": (bool, None, None, "冻结 AI 棋手 B（执黑）的学习：只下棋不学习"),
+    "elo_every": (int, 5, 5000, "每多少轮测一次 Elo 天梯：存一个快照并和历史快照对战；训练很快时调大，免得测评跟不上"),
 }
 WORKER_KEYS = ("sims", "temp_plies", "c_puct", "dir_eps", "fast_prob", "fast_sims")
 
@@ -264,12 +266,19 @@ class AZTrainer(Trainer):
         self.write_weights()
         self.write_live_cfg()
         self.ladder.ensure_anchor()
-        p = self.ctx.Process(target=arena_main, daemon=True,
-                             args=(self.cfg, self.elo_q, self.q, self.stop_ev, self.running))
-        p.start()
-        self.procs.append(p)
+        for _ in range(max(1, self.cfg.get("elo_arenas", 2))):   # 竞技场进程（CPU），多开几个免得测评跟不上训练
+            p = self.ctx.Process(target=arena_main, daemon=True,
+                                 args=(self.cfg, self.elo_q, self.q, self.stop_ev, self.running))
+            p.start()
+            self.procs.append(p)
         if self.iteration > 0 and len(self.ladder.available()) <= 1:
             self.elo_snapshot()     # 第一次启用天梯：马上给当前网络定个分
+        backlog = self.ladder.backfill(self.cfg["elo_every"])   # 上次退出时还没下的对战（只存在内存队列里）
+        for j in backlog:
+            self.elo_q.put(j)
+        if backlog:
+            self.log_event(f"补测天梯：{len(set(j['a'] for j in backlog))} 个快照之前没测（重启时任务丢失），"
+                           f"补发 {len(backlog)} 场对战")
         infer_qs = [None] * self.cfg["workers"]
         if self.cfg.get("worker_device") == "server":   # 集中 GPU 推理服务（infer.py）
             nw, ns = self.cfg["workers"], max(1, self.cfg.get("infer_servers", 1))

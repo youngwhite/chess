@@ -206,9 +206,34 @@ class Ladder:
     def add_snapshot(self, it, red_sd, black_sd):
         """保存快照并返回要下的对战任务。"""
         self.ensure_anchor()
-        have = [k for k in self.available() if k < it]
         save_pair(self.snap_path(it), red_sd, black_sd, it)
         self.snaps[it] = True
+        picks = self._pick_opponents(it)
+        self.thin(keep=set(picks) | {it})
+        self.save()
+        return self._make_jobs(it, picks)
+
+    def unplayed(self):
+        """有快照文件、但一局天梯都没下过的轮次（对战任务只在内存队列里，重启会丢）。"""
+        played = {r[0] for r in self.records} | {r[1] for r in self.records}
+        return [k for k in self.available() if k > 0 and k not in played]
+
+    def backfill(self, every):
+        """给没下过的快照补发对战任务；只补轮次是 every 整数倍的，和当前测评间隔对齐。"""
+        jobs = []
+        for it in self.unplayed():
+            if it % every == 0:
+                jobs += self._make_jobs(it, self._pick_opponents(it))
+        return jobs
+
+    def _make_jobs(self, it, picks):
+        jobs = [{"a": it, "b": j, "a_path": self.snap_path(it), "b_path": self.snap_path(j),
+                 "games": self.cfg["elo_games"], "sims": self.cfg["elo_sims"], "time": time.time()} for j in picks]
+        self.pending += len(jobs)
+        return jobs
+
+    def _pick_opponents(self, it):
+        have = [k for k in self.available() if k < it]
         picks = []
         if have:
             picks.append(have[-1])
@@ -217,13 +242,7 @@ class Ladder:
             older = [k for k in have if k not in picks]
             if older:   # 再加一个更早的对手，拉开分差、校准整条曲线
                 picks.append(random.choice(older))
-        picks = list(dict.fromkeys(picks))[: self.cfg["elo_opponents"]]
-        self.thin(keep=set(picks) | {it})
-        self.save()
-        jobs = [{"a": it, "b": j, "a_path": self.snap_path(it), "b_path": self.snap_path(j),
-                 "games": self.cfg["elo_games"], "sims": self.cfg["elo_sims"], "time": time.time()} for j in picks]
-        self.pending += len(jobs)
-        return jobs
+        return list(dict.fromkeys(picks))[: self.cfg["elo_opponents"]]
 
     def thin(self, keep):
         """elo_pool > 0 时，快照文件太多就删掉与前一个间隔最小的。默认 0 = 全部永久保留。"""
