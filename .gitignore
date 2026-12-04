@@ -1,0 +1,9 @@
+runs/
+__pycache__/
+custom_sfx/
+local_samples/
+azure_speech.json
+.cosyvoice/
+.tunnel_url
+.claude/
+.DS_Store

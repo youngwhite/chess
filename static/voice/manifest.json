@@ -1,0 +1,10 @@
+{
+ "voices": [
+  {
+   "id": "cv_caster",
+   "label": "游戏解说（本地情绪模型）",
+   "cosy": true
+  }
+ ],
+ "default": "cv_caster"
+}

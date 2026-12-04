@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 象棋道场</title>
+<link rel="stylesheet" href="style.css">
+<!-- 赢棋时的草书“胜”：只取这一个字（刘建毛草），加载不了就用系统行楷 -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Liu+Jian+Mao+Cao&text=%E8%83%9C&display=swap">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+<aside class="side">
+  <div class="logo" id="logoHome" title="回到主界面"><span class="seal">相</span>AI 象棋道场</div>
+  <div class="ctrl">
+    <button id="btnHome">🏠 主界面</button>
+    <button id="btnRun" class="primary">▶ 开始训练</button>
+  </div>
+  <div class="stat-block" id="statBlock"></div>
+</aside>
+
+<main class="center">
+  <!-- 棋盘区域：高度 = 整屏 − 下方固定的两行控制区，不随模式变化 -->
+  <div class="board-wrap"><svg id="board" viewBox="0 0 760 840"></svg>
+
+    <div id="trainOverlay" style="display:none">
+      <div class="setup-card wide">
+        <div class="setup-title">开始训练</div>
+        <div class="train-now" id="trainNow"></div>
+        <div class="two-col">
+          <div>
+            <div class="setup-sub">训练多久</div>
+            <div class="dur">
+              <label class="dur-opt"><input type="radio" name="dur" value="forever" checked>
+                <span><b>一直训练</b><small>直到我手动暂停</small></span></label>
+              <label class="dur-opt"><input type="radio" name="dur" value="iters">
+                <span><b>再训练 <input type="number" id="durIters" value="20" min="1" max="100000"> 轮</b><small id="durItersHint">到点自动暂停并存档</small></span></label>
+              <label class="dur-opt"><input type="radio" name="dur" value="minutes">
+                <span><b>训练 <input type="number" id="durMinutes" value="30" min="1" max="100000"> 分钟</b><small id="durMinutesHint">到点自动暂停并存档</small></span></label>
+            </div>
+          </div>
+          <div id="trainParams">
+            <div class="setup-sub" title="取消勾选 = 冻结：照常下棋，但不更新网络">谁来学习 <span class="hint">（不勾 = 冻结）</span></div>
+            <div class="learners">
+              <label><input type="checkbox" id="learnA" checked><span class="side-avatar red sm">帥</span>A（执红）</label>
+              <label><input type="checkbox" id="learnB" checked><span class="side-avatar black sm">將</span>B（执黑）</label>
+            </div>
+            <div class="setup-sub" title="更多参数在「控制」页">训练参数</div>
+            <div class="setup-row" title="推演：先列出所有能走的棋，网络凭直觉给每步打分；然后在脑子里推演 N 轮——每轮挑一步、设想对手和自己接下来几步、再判断局面好坏；推演次数最多的那步就是最终走法。"><span>每步推演</span><div class="seg" id="trainSimsSeg"></div></div>
+            <div class="setup-row"><span>学习率</span><select id="trainLr"></select></div>
+            <div class="setup-row"><span>回顾 λ</span><select id="trainLambda"></select></div>
+          </div>
+        </div>
+        <div class="setup-btns">
+          <button id="btnCancelTrain" class="btn">取消</button>
+          <button id="btnConfirmTrain" class="btn-primary">▶ 开始训练</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 赢棋：草书“胜”盖住棋盘，点一下收起 -->
+    <div id="victory" class="victory" style="display:none" title="点一下收起，继续看棋盘">
+      <div class="v-box"><span class="v-char">胜</span><span class="v-seal" id="vSeal">对手认输</span></div>
+      <div class="v-sub" id="vSub"></div>
+      <div class="v-hint">点任意处收起</div>
+    </div>
+
+    <div id="onlineOverlay" style="display:none">
+      <div class="setup-card">
+        <!-- 房主：创建房间 -->
+        <div id="onCreate">
+          <div class="setup-title">联机对局</div>
+          <div class="setup-sub">你的名字</div>
+          <input class="on-name" id="onName" maxlength="12" placeholder="朋友会看到这个名字">
+          <div class="setup-sub">你执哪一方</div>
+          <div class="side-pick three">
+            <label class="side-opt red"><input type="radio" name="onSide" value="1" checked>
+              <span class="side-avatar red">帥</span><b>执红 · 先走</b></label>
+            <label class="side-opt black"><input type="radio" name="onSide" value="-1">
+              <span class="side-avatar black">將</span><b>执黑 · 后走</b></label>
+            <label class="side-opt"><input type="radio" name="onSide" value="0">
+              <span class="side-avatar rand">?</span><b>随机</b></label>
+          </div>
+          <div class="setup-btns">
+            <button id="onCancel" class="btn">返回主界面</button>
+            <button id="onCreateBtn" class="btn-primary">创建房间</button>
+          </div>
+        </div>
+        <!-- 房主：等朋友加入 -->
+        <div id="onInvite" style="display:none">
+          <div class="setup-title">邀请朋友</div>
+          <div class="on-code">房间号 <b id="onCode"></b></div>
+          <div class="setup-sub">把下面的链接发给朋友，对方用浏览器打开就能加入</div>
+          <div id="onLinks"></div>
+          <p class="hint" id="onLinkHint">朋友不在身边、不在同一个网络的话，见 README「联机对局」里的外网办法。</p>
+          <div class="on-wait" id="onWait"><span class="dot-pulse"></span>等待朋友加入…</div>
+          <div class="setup-btns">
+            <button id="onInviteBack" class="btn">返回主界面</button>
+            <button id="onInviteClose" class="btn-primary" style="display:none">开始下棋</button>
+          </div>
+        </div>
+        <!-- 朋友：加入房间 -->
+        <div id="onJoin" style="display:none">
+          <div class="setup-title">加入对局</div>
+          <p class="on-from" id="onFrom"></p>
+          <div class="setup-sub">你的名字</div>
+          <input class="on-name" id="onJoinName" maxlength="12" placeholder="对方会看到这个名字">
+          <p class="hint err" id="onJoinErr"></p>
+          <div class="setup-btns"><button id="onJoinBtn" class="btn-primary">加入</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="setupOverlay" style="display:none">
+      <div class="setup-card">
+        <div class="setup-title">和 AI 下一盘</div>
+        <div class="setup-sub">选择你执哪一方</div>
+        <div class="side-pick">
+          <label class="side-opt red"><input type="radio" name="side" value="1" checked>
+            <span class="side-avatar red">帥</span><b>执红 · 先走</b><span>对手：<b>AI 棋手 B</b>（执黑）</span></label>
+          <label class="side-opt black"><input type="radio" name="side" value="-1">
+            <span class="side-avatar black">將</span><b>执黑 · 后走</b><span>对手：<b>AI 棋手 A</b>（执红）</span></label>
+        </div>
+        <div class="setup-sub">对局设置</div>
+        <div class="setup-row"><span>对手版本</span><select id="playOpp"><option value="current">当前网络（最新）</option></select></div>
+        <div class="setup-row"><span>AI 思考强度</span>
+          <div class="seg" id="simsSeg">
+            <label><input type="radio" name="sims" value="1"><span>直觉<small>不推演</small></span></label>
+            <label><input type="radio" name="sims" value="50"><span>入门<small>50 轮</small></span></label>
+            <label><input type="radio" name="sims" value="200" checked><span>标准<small>200 轮</small></span></label>
+            <label><input type="radio" name="sims" value="800"><span>强<small>800 轮</small></span></label>
+            <label><input type="radio" name="sims" value="1600"><span>最强<small>1600 轮</small></span></label>
+          </div></div>
+        <label class="setup-row check"><input type="checkbox" id="playTrain" checked>
+          <span>这盘棋计入训练<small id="trainHint">和你同色的 AI 棋手会把你的着法当“示范”来学；你的对手学习这盘的胜负，并学着预测你的走法。</small></span></label>
+        <div class="setup-btns">
+          <button id="btnCancelSetup" class="btn">取消，返回观战</button>
+          <button id="playResume" class="btn" style="display:none">继续上次未下完的</button>
+          <button id="btnNewGame" class="btn-primary">开始对局</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 棋盘下方固定两行：第一行（对弈时是悔棋 / 提和 / 弃局，观战时是本局信息），第二行是回放控制 -->
+  <div class="board-controls">
+    <div class="ctl-row">
+      <div class="infobar" id="infoBar"><span class="mode-tag" id="pausedBadge" style="display:none"></span><span id="infoText">—</span></div>
+      <div class="playbar" id="playBar" style="display:none">
+        <span id="playBarMsg"></span>
+        <span id="thinkBox" class="think-inline" style="display:none">
+          <span class="thinking" id="thinkText">AI 思考中…</span><span class="think-bar"><i id="thinkFill"></i></span><span id="thinkEta" class="hint"></span>
+        </span>
+        <button id="btnUndo" class="in-game" title="退回到你上一步之前">↶ 悔棋</button>
+        <button id="btnDraw" class="in-game" title="向 AI 提议和棋，AI 根据自己的局面评估决定是否同意">🤝 提和</button>
+        <button id="btnResign" class="in-game" title="放弃这盘棋，记为你输">🏳 弃局</button>
+        <button class="open-setup" title="重新选择执子，开始新的一盘">🔄 新对局</button>
+        <button id="btnLeave" title="回到训练观战">↩ 返回</button>
+      </div>
+      <div class="playbar" id="onlineBar" style="display:none">
+        <span id="onMsg"></span>
+        <span id="onAsk" class="on-ask" style="display:none"><span id="onAskText"></span>
+          <button id="onAccept" class="ok">同意</button><button id="onReject">拒绝</button></span>
+        <button id="onUndo" class="on-game" title="请求退回你的上一步，需要对方同意">↶ 悔棋</button>
+        <button id="onDraw" class="on-game" title="向对方提议和棋">🤝 提和</button>
+        <button id="onResign" class="on-game" title="认输，记为对方胜">🏳 认输</button>
+        <button id="onRematch" class="on-end" title="再下一盘，双方交换红黑">🔄 再来一局</button>
+        <button id="onShowInvite" class="host-only" title="再看一次邀请链接">🔗 邀请</button>
+        <button id="onLeave" class="host-only" title="回到主界面（房间保留，可以从「联机对局」回来）">↩ 返回</button>
+      </div>
+    </div>
+    <div class="toolbar ctl-row">
+      <button data-nav="first" title="开局">⏮</button>
+      <button data-nav="prev" title="上一步（←）">◀</button>
+      <button id="btnPlay" title="播放 / 暂停（空格）">⏸</button>
+      <button data-nav="next" title="下一步（→）">▶</button>
+      <button data-nav="last" title="终局">⏭</button>
+      <span id="plyLabel" class="ply-label">—</span>
+      <label title="回放速度"><span class="lbl">速度 </span><select id="speed">
+        <option value="1200">慢</option><option value="600" selected>中</option>
+        <option value="250">快</option><option value="80">极快</option></select></label>
+      <label class="chip" title="自动跟随最新的实时对局"><input type="checkbox" id="follow" checked><span>跟随最新</span></label>
+      <label class="chip" title="在棋盘上画出 AI 的候选着法"><input type="checkbox" id="arrows" checked><span>箭头</span></label>
+      <label class="chip" id="soundLabel" title="落子声"><input type="checkbox" id="soundOn" checked><span id="soundText">🔊</span></label>
+    </div>
+  </div>
+</main>
+
+<section class="panel">
+  <div class="player" id="cardRed"></div>
+  <div class="player" id="cardBlack"></div>
+  <nav class="tabs">
+    <button class="active" data-tab="analysis" title="当前这盘棋：每一步的思考、局面评估、着法记录"><span class="ti">♟</span>当前</button>
+    <button data-tab="games" title="历史对局的棋谱和开局偏好"><span class="ti">📜</span>历史</button>
+    <button data-tab="control" title="训练参数、Elo 天梯、快照、日志、系统信息"><span class="ti">⚙️</span>训练</button>
+    <button data-tab="curves" title="训练过程分析：Elo、胜负、熵、损失等曲线"><span class="ti">📊</span>分析</button>
+  </nav>
+  <div class="tab-body">
+    <div class="tab active" id="tab-analysis">
+      <div id="gameTitle" class="game-title">等待第一盘对局…</div>
+      <div class="move-card" id="moveCard"></div>
+      <div class="chart-box mid"><canvas id="chGame"></canvas></div>
+      <div class="list-head"><span class="sub-title">着法记录 <span class="hint">点击跳转</span></span><span class="pager" id="movePager"></span></div>
+      <div class="move-list fill" id="moveList"></div>
+    </div>
+
+    <div class="tab" id="tab-curves">
+      <div class="chart-grid">
+        <div class="cg" title="每 20 轮把 A、B 的网络存成快照，与历史快照交叉对战（每步推演 32 轮）。第 0 轮 = 随机网络 = 0 分；分差 200 ≈ 高分方期望得分 76%。阴影为 ±1 标准误。">
+          <div class="cg-t">Elo 天梯 <span class="hint" id="eloHint"></span></div><div class="cg-c"><canvas id="chElo"></canvas></div></div>
+        <div class="cg" title="自我对弈胜 / 负 / 和比例（10 轮滑动平均）">
+          <div class="cg-t">自我对弈结果</div><div class="cg-c"><canvas id="chResult"></canvas></div></div>
+        <div class="cg" title="只用网络直觉、不推演时对随机走子的得分：胜 1、和 0.5">
+          <div class="cg-t">对随机得分</div><div class="cg-c"><canvas id="chEval"></canvas></div></div>
+        <div class="cg" title="策略熵越低，说明 AI 越“确定”自己该怎么走">
+          <div class="cg-t">策略熵</div><div class="cg-c"><canvas id="chEnt"></canvas></div></div>
+        <div class="cg" title="实线：网络直觉的首选 = 推演后首选的比例；虚线：猜中对手实际走法的比例">
+          <div class="cg-t">直觉与推演一致率</div><div class="cg-c"><canvas id="chAgree"></canvas></div></div>
+        <div class="cg" title="价值网络预测局面胜负的误差">
+          <div class="cg-t">价值损失</div><div class="cg-c"><canvas id="chVL"></canvas></div></div>
+        <div class="cg" title="平均对局步数与每盘吃子次数">
+          <div class="cg-t">步数 / 吃子</div><div class="cg-c"><canvas id="chLen"></canvas></div></div>
+        <div class="cg" title="将死、困毙、超步数、无吃子各占的比例">
+          <div class="cg-t">终局方式</div><div class="cg-c"><canvas id="chReason"></canvas></div></div>
+      </div>
+    </div>
+
+    <div class="tab" id="tab-games">
+      <div class="open-summary" id="openSummary" title="最近对局里 A 的首着和 B 的应着的分布；某几步占比越来越高，说明 AI 形成了开局偏好"></div>
+      <div class="list-head"><span class="sub-title">棋谱 <span class="hint">点一盘开始回放</span></span><span class="pager" id="gamePager"></span></div>
+      <div id="gameList" class="game-list fill"></div>
+    </div>
+
+    <div class="tab" id="tab-control">
+      <div class="subtabs">
+        <button class="active" data-sub="params">参数</button>
+        <button data-sub="elo">天梯</button>
+        <button data-sub="snaps">快照</button>
+        <button data-sub="log">日志</button>
+        <button data-sub="sys">系统</button>
+      </div>
+      <div class="sub active" id="sub-params">
+        <div id="paramForm"></div>
+        <p class="hint">修改立即生效：自我对弈进程几秒内读到，学习参数在下一次训练时生效，重启后保留。鼠标停在参数名上可看说明。</p>
+      </div>
+      <div class="sub" id="sub-elo">
+        <div class="list-head"><span class="sub-title">Elo 天梯 <button id="btnElo" class="btn small">🏆 立即测一次</button></span><span class="pager" id="eloPager"></span></div>
+        <div id="eloInfo" class="hint"></div>
+        <div id="eloMatches" class="fill"></div>
+      </div>
+      <div class="sub" id="sub-snaps">
+        <div class="list-head"><span class="sub-title">完整存档（可回滚） <button id="btnSnapshot" class="btn small">💾 保存当前</button></span><span class="pager" id="snapPager"></span></div>
+        <div id="snapList" class="fill"></div>
+      </div>
+      <div class="sub" id="sub-log">
+        <div class="list-head"><span class="sub-title">操作日志</span><span class="pager" id="logPager"></span></div>
+        <div id="eventLog" class="fill"></div>
+      </div>
+      <div class="sub" id="sub-sys">
+        <div class="sub-title">系统信息</div>
+        <div class="sys-grid" id="sysInfo"></div>
+        <div class="sub-title">存档 <span class="hint">（便于日后分析，见 README）</span></div>
+        <div id="archiveInfo" class="hint"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="home">
+  <div class="home-inner" id="homeInner">
+    <div class="home-logo"><span class="home-seal">相</span>AI 象棋道场</div>
+    <div class="home-menu" id="homeMenu">
+      <button class="home-item" id="homeTrain">
+        <span class="home-icon">练</span>
+        <span class="home-text"><b>训练 AI 棋手</b><small>让 A、B 自我对弈学习，设置训练时长和参数，实时观察学习过程</small></span>
+      </button>
+      <button class="home-item" id="homePlay">
+        <span class="home-icon">弈</span>
+        <span class="home-text"><b>和 AI 下棋</b><small>选择执红或执黑，和正在训练的 AI 棋手（或它的历史版本）对弈</small></span>
+      </button>
+      <button class="home-item" id="homeOnline">
+        <span class="home-icon">友</span>
+        <span class="home-text"><b>联机对局</b><small>创建房间、把邀请链接发给朋友，两个人在各自的电脑上对弈</small></span>
+      </button>
+      <button class="home-item" id="homeAnalyze">
+        <span class="home-icon">谱</span>
+        <span class="home-text"><b>分析 AI 棋路</b><small>回放历史对局、逐步查看每一步的思考，看 Elo 曲线和开局偏好</small></span>
+      </button>
+      <button class="home-item" id="homeSettings">
+        <span class="home-icon">设</span>
+        <span class="home-text"><b>游戏设置</b><small>声音、显示和对弈的默认选项</small></span>
+      </button>
+    </div>
+
+    <div class="home-settings" id="settingsPanel" style="display:none">
+      <div class="set-head"><button class="btn" id="settingsBack">← 返回主界面</button><b>游戏设置</b>
+        <span class="set-foot"><span class="hint">设置保存在本浏览器，立即生效</span><button class="btn" id="setReset">恢复默认设置</button></span></div>
+      <div class="set-list">
+        <div class="set-group">
+          <div class="set-title">🔊 声音</div>
+          <div class="set-row"><span>音量</span>
+            <div class="set-ctl"><input type="range" id="setVolume" min="0" max="100" step="5"><span id="setVolumeVal" class="set-num"></span></div></div>
+        </div>
+        <div class="set-group">
+          <div class="set-title">🎵 音效试听 <small>点 ▶ 单独播放；⬆ 上传或 🎙 录音可以换成你自己的声音</small></div>
+          <div class="sfx-list" id="sfxList"></div>
+        </div>
+        <div class="set-group">
+          <div class="set-title">👀 显示</div>
+          <div class="set-row" title="标准：深红 / 炭黑实心棋子、象牙色字，明暗分明，色弱也能分清"><span>棋子样式</span>
+            <select id="setPieceStyle"><option value="contrast">标准（红黑实心）</option><option value="classic">复古（象牙棋子）</option></select></div>
+          <label class="set-row" title="在棋盘上画出 AI 下一步考虑的几个着法"><span>候选着法箭头</span><input type="checkbox" id="setArrows"></label>
+          <div class="set-row" title="观战、回放时每步的间隔"><span>回放速度</span>
+            <select id="setSpeed"><option value="1200">慢</option><option value="600">中</option><option value="250">快</option><option value="80">极快</option></select></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<script src="app.js"></script>
+<script src="online.js"></script>
+</body>
+</html>
