@@ -55,6 +55,10 @@ AZ_CFG = dict(
     freeze_black=False,
     elo_every=20,            # 每多少轮做一次 Elo 天梯测试
     elo_arenas=2,            # 天梯竞技场进程数
+    # Elo 走平自动暂停：最新快照比 plateau_window 轮前的快照涨幅不显著（< 1 个标准误），
+    # 连续 plateau_checks 次就自动暂停并存档。停下不丢任何东西，在网页上点「开始训练」就能接着练。
+    plateau_window=2000,     # 0 = 关闭
+    plateau_checks=3,
     elo_sims=32,             # 天梯对局每步模拟次数
     elo_games=8,             # 每个对手、每种执色下几盘（一个对手共 16 盘）
     elo_opponents=3,         # 每次和几个历史快照对战
@@ -82,6 +86,8 @@ LIVE_PARAMS = {
     "human_repeat": (int, 1, 32, "人机对局在回放池里的份数"),
     "freeze_red": (bool, None, None, "冻结 AI 棋手 A（执红）的学习：只下棋不学习"),
     "freeze_black": (bool, None, None, "冻结 AI 棋手 B（执黑）的学习：只下棋不学习"),
+    "plateau_window": (int, 0, 50000, "Elo 走平自动暂停：和多少轮之前的快照比；0 = 关闭"),
+    "plateau_checks": (int, 1, 50, "连续多少次测评都没显著上涨就自动暂停"),
     "elo_every": (int, 5, 5000, "每多少轮测一次 Elo 天梯：存一个快照并和历史快照对战；训练很快时调大，免得测评跟不上"),
 }
 WORKER_KEYS = ("sims", "temp_plies", "c_puct", "dir_eps", "fast_prob", "fast_sims")
@@ -340,6 +346,34 @@ class AZTrainer(Trainer):
                 traceback.print_exc()
                 self.phase = f"出错: {e}"
 
+    def check_plateau(self, it):
+        """最新快照的对战全部下完后，看棋力还涨不涨；连续几次不涨就自动暂停。"""
+        cfg = self.cfg
+        window = cfg.get("plateau_window", 0)
+        if not window or not self.running.is_set():
+            return
+        done = getattr(self, "plateau_done", set())
+        self.plateau_done = done
+        if it in done or it != max(self.ladder.ratings, default=None):
+            return   # 只看最新快照；补测的旧快照不算
+        if sum(1 for m in self.ladder.matches if m["a"] == it) < cfg["elo_opponents"]:
+            return   # 这个快照的对战还没下完
+        done.add(it)
+        p = self.ladder.progress(it, window)
+        if p is None:
+            return
+        flat = p["gain"] < p["err"]
+        self.plateau_strikes = getattr(self, "plateau_strikes", 0) + 1 if flat else 0
+        n = cfg["plateau_checks"]
+        self.log_event(f"棋力进展：第 {it} 轮比第 {p['ref']} 轮 {p['gain']:+.0f} 分（误差 ±{p['err']:.0f}）"
+                       + (f"，不显著（连续 {self.plateau_strikes}/{n} 次）" if flat else "，仍在上涨"))
+        if flat and self.plateau_strikes >= n:
+            self.log_event(f"Elo 连续 {n} 次没有显著上涨（窗口 {window} 轮），自动暂停并存档；"
+                           "想接着练就点「开始训练」，或在「控制」页调大 plateau_window / 设为 0 关闭")
+            self.plateau_strikes = 0
+            self.set_paused(True)
+            self.save()
+
     def handle(self, msg):
         kind = msg[0]
         if kind == "plies":
@@ -361,6 +395,7 @@ class AZTrainer(Trainer):
             if r:
                 self.log_event(f"Elo 测试：第 {job['a']} 轮 vs 第 {job['b']} 轮，得分 "
                                f"{self.ladder.matches[-1]['a_score'] * 100:.0f}%；A {r[0]:.0f}，B {r[2]:.0f}")
+            self.check_plateau(job["a"])
         elif kind == "discard":
             self.discard_pending += msg[2]
             self.discarded_total += msg[2]

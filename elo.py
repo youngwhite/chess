@@ -281,6 +281,22 @@ class Ladder:
         played = {r[0] for r in self.records} | {r[1] for r in self.records}
         self.ratings, self.adv = fit_ratings(self.records, [k for k in iters if k in played or k == 0])
 
+    def progress(self, it, window):
+        """第 it 轮快照比约 window 轮之前的快照涨了多少（红黑两方等级分取平均）。
+
+        返回 {"latest", "ref", "gain", "err"}；err 是两者误差合成的一个标准误。没有可比的旧快照时返回 None。
+        """
+        if it not in self.ratings:
+            return None
+        refs = [k for k in self.ratings if k <= it - window]
+        if not refs:
+            return None
+        ref = max(refs)
+        a, b = self.ratings[it], self.ratings[ref]
+        gain = (a[0] + a[2]) / 2 - (b[0] + b[2]) / 2
+        err = math.sqrt((a[1] ** 2 + a[3] ** 2) / 4 + (b[1] ** 2 + b[3] ** 2) / 4)
+        return {"latest": it, "ref": ref, "gain": gain, "err": err}
+
     def latest(self):
         if len(self.ratings) < 2:
             return None
