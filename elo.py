@@ -19,7 +19,7 @@ import torch
 
 from archive import compact_moves
 from mcts import SelfPlay
-from model import Net
+from model import Net, net_from_state
 from xiangqi import BLACK, RED
 
 C = math.log(10) / 400
@@ -39,14 +39,10 @@ def save_pair(path, red_sd, black_sd, iteration):
     os.replace(tmp, path)
 
 
-def load_pair(path, cfg):
+def load_pair(path, cfg=None):
+    """读取快照；网络结构从权重里推断（渐进式扩网络后，不同阶段的快照大小不同）。"""
     ck = torch.load(path, map_location="cpu")
-    nets = {}
-    for side, key in ((RED, "red"), (BLACK, "black")):
-        net = make_net(cfg)
-        net.load_state_dict({k: v.float() for k, v in ck[key].items()})
-        nets[side] = net.eval()
-    return nets
+    return {side: net_from_state(ck[key]).eval() for side, key in ((RED, "red"), (BLACK, "black"))}
 
 
 def play_match(net_red, net_black, n, cfg, run_ev=None, stop_ev=None):

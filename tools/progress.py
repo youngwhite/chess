@@ -208,7 +208,7 @@ def render(d, url, interval):
         pl = st.get("plateau") or {}
         if pl.get("window"):
             lp = pl.get("last")
-            rule = "和 %d 轮前比，连续 %d 次不显著上涨就自动暂停" % (pl["window"], pl["checks"])
+            rule = "和 %d 轮前比，连续 %d 次不显著上涨算走平" % (pl["window"], pl["checks"])
             if lp:
                 verdict = (yellow("不显著（连续 %d/%d 次）" % (pl["strikes"], pl["checks"])) if lp["flat"]
                            else green("仍在上涨"))
@@ -216,13 +216,26 @@ def render(d, url, interval):
                            f"{verdict}   {dim('（' + rule + '）')}")
             else:
                 out.append("进展    " + dim("等下一个快照测完再判断（" + rule + "）"))
+            # 走平时下一步会做什么
+            if pl.get("lr_drops", 0) < pl.get("lr_drops_max", 1):
+                nxt = "学习率 × %g" % st["cfg"].get("lr_decay", 0.3)
+            elif st.get("next_stage"):
+                nxt = "网络扩到 %d×%d" % tuple(st["next_stage"])
+            else:
+                nxt = "暂停并存档（网络已是计划的最后一档）"
+            since = pl.get("last_action") or 0
+            wait = (" · 上次应对在第 %d 轮，第 %d 轮之后的快照才开始判断" % (since, since + pl["window"])
+                    if since and st["iteration"] < since + pl["window"] + 100 else "")
+            out.append(f"        走平时下一步：{bold(nxt)}" + dim(wait))
         else:
-            out.append(f"进展    {dim('Elo 走平自动暂停：已关闭')}")
+            out.append(f"进展    {dim('Elo 走平检测：已关闭（不降学习率、不扩网络、不暂停）')}")
 
         # ---- 参数与事件
         c = st["cfg"]
+        warm = f"（扩网络后预热中，还剩 {c['warmup_left']} 步）" if c.get("warmup_left") else ""
+        out.append(f"网络    {bold(st.get('arch', '?'))} · {st['params'] / 1e6:.2f}M 参数 × 2 · 学习率 {c['lr']:g}{warm}")
         out.append(f"参数    replay_ratio {c['replay_ratio']} · 推演 {c['sims']}（快推 {c.get('fast_sims')}，比例 {c.get('fast_prob')}）· "
-                   f"lr {c['lr']} · λ {c.get('td_lambda')} · Elo 每 {c.get('elo_every')} 轮")
+                   f"λ {c.get('td_lambda')} · Elo 每 {c.get('elo_every')} 轮")
         out.append("")
         out.append("最近事件")
         for e in (st.get("events") or [])[:6]:

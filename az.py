@@ -55,10 +55,20 @@ AZ_CFG = dict(
     freeze_black=False,
     elo_every=20,            # 每多少轮做一次 Elo 天梯测试
     elo_arenas=2,            # 天梯竞技场进程数
-    # Elo 走平自动暂停：最新快照比 plateau_window 轮前的快照涨幅不显著（< 1 个标准误），
-    # 连续 plateau_checks 次就自动暂停并存档。停下不丢任何东西，在网页上点「开始训练」就能接着练。
-    plateau_window=2000,     # 0 = 关闭
+    # Elo 走平时的应对：最新快照比 plateau_window 轮前的快照涨幅不显著（< 1 个标准误），连续 plateau_checks 次
+    # 就算走平。走平时按顺序：① 学习率乘 lr_decay（每个网络大小最多降 lr_drops_max 次）；② 按 grow_plan 扩大网络
+    # （保持函数不变地加宽 / 加深，学习率恢复 lr_base 并预热 grow_warmup 步）；③ 扩到最后一档还走平就暂停并存档。
+    plateau_window=1000,     # 0 = 关闭
     plateau_checks=3,
+    lr_base=1e-3,
+    lr_decay=0.3,
+    lr_drops_max=1,
+    grow_plan="64x8,128x8,128x16",   # 通道 x 残差块；加宽只支持整数倍
+    grow_warmup=200,         # 扩网络后学习率从 0 线性升到 lr_base 的训练步数
+    # 以下是训练过程中的状态，跟着存档走
+    lr_drops=0,              # 当前网络大小下已经降过几次学习率
+    plateau_last_action=0,   # 最近一次应对（降学习率 / 扩网络）发生在第几轮
+    warmup_left=0,
     elo_sims=32,             # 天梯对局每步模拟次数
     elo_games=8,             # 每个对手、每种执色下几盘（一个对手共 16 盘）
     elo_opponents=3,         # 每次和几个历史快照对战
@@ -86,8 +96,8 @@ LIVE_PARAMS = {
     "human_repeat": (int, 1, 32, "人机对局在回放池里的份数"),
     "freeze_red": (bool, None, None, "冻结 AI 棋手 A（执红）的学习：只下棋不学习"),
     "freeze_black": (bool, None, None, "冻结 AI 棋手 B（执黑）的学习：只下棋不学习"),
-    "plateau_window": (int, 0, 50000, "Elo 走平自动暂停：和多少轮之前的快照比；0 = 关闭"),
-    "plateau_checks": (int, 1, 50, "连续多少次测评都没显著上涨就自动暂停"),
+    "plateau_window": (int, 0, 50000, "Elo 走平检测：和多少轮之前的快照比；0 = 关闭（不降学习率、不扩网络、不暂停）"),
+    "plateau_checks": (int, 1, 50, "连续多少次测评都没显著上涨就算走平（走平时依次：降学习率 → 扩网络 → 暂停）"),
     "elo_every": (int, 5, 5000, "每多少轮测一次 Elo 天梯：存一个快照并和历史快照对战；训练很快时调大，免得测评跟不上"),
 }
 WORKER_KEYS = ("sims", "temp_plies", "c_puct", "dir_eps", "fast_prob", "fast_sims")
@@ -136,6 +146,7 @@ class AZTrainer(Trainer):
     algo = "mcts"
     DEFAULTS = AZ_CFG
     LIVE_KEYS = tuple(LIVE_PARAMS)
+    STATE_KEYS = ("lr_drops", "plateau_last_action", "warmup_left")   # 不在网页上调、但要跟着存档走
 
     def __init__(self, run_dir="runs/az", device="auto", cfg=None):
         super().__init__(run_dir=run_dir, device=device, cfg=cfg)
@@ -362,6 +373,8 @@ class AZTrainer(Trainer):
         p = self.ladder.progress(it, window)
         if p is None:
             return
+        if p["ref"] < cfg.get("plateau_last_action", 0):
+            return   # 刚降过学习率 / 扩过网络：等对照快照也在那之后再判断，免得拿应对之前的棋力比
         flat = p["gain"] < p["err"]
         self.plateau_strikes = getattr(self, "plateau_strikes", 0) + 1 if flat else 0
         self.plateau_last = dict(p, flat=flat)
@@ -369,11 +382,63 @@ class AZTrainer(Trainer):
         self.log_event(f"棋力进展：第 {it} 轮比第 {p['ref']} 轮 {p['gain']:+.0f} 分（误差 ±{p['err']:.0f}）"
                        + (f"，不显著（连续 {self.plateau_strikes}/{n} 次）" if flat else "，仍在上涨"))
         if flat and self.plateau_strikes >= n:
-            self.log_event(f"Elo 连续 {n} 次没有显著上涨（窗口 {window} 轮），自动暂停并存档；"
-                           "想接着练就点「开始训练」，或在「控制」页调大 plateau_window / 设为 0 关闭")
             self.plateau_strikes = 0
+            self.plateau_step(f"Elo 连续 {n} 次没有显著上涨（窗口 {window} 轮）")
+
+    # -------------------------------------------------------------- 走平时的应对
+    def next_stage(self):
+        """grow_plan 里比当前网络大的下一档；没有了返回 None。"""
+        ch, bl = self.cfg["channels"], self.cfg["blocks"]
+        for item in str(self.cfg.get("grow_plan", "")).replace(" ", "").split(","):
+            if not item:
+                continue
+            c, b = (int(x) for x in item.lower().split("x"))
+            if c >= ch and b >= bl and (c, b) != (ch, bl) and c % ch == 0:
+                return c, b
+        return None
+
+    def plateau_step(self, reason, manual=False):
+        """依次：降学习率 → 扩网络 → 暂停。返回做了什么。"""
+        cfg = self.cfg
+        who = "手动推进一档" if manual else reason
+        if cfg.get("lr_drops", 0) < cfg.get("lr_drops_max", 1):
+            lr = max(cfg["lr"] * cfg.get("lr_decay", 0.3), 1e-5)
+            old = cfg["lr"]
+            self.update_cfg({"lr": lr})
+            cfg["lr_drops"] = cfg.get("lr_drops", 0) + 1
+            action = f"学习率 {old:g} → {lr:g}"
+        elif self.next_stage():
+            c, b = self.next_stage()
+            old = f"{cfg['channels']}×{cfg['blocks']}"
+            self.grow_network(c, b)
+            action = f"网络从 {old} 扩到 {c}×{b}（保持棋力不变），学习率恢复 {cfg['lr']:g} 并预热 {cfg['grow_warmup']} 步"
+        else:
+            self.log_event(f"{who}：已经降过学习率、网络也扩到了计划的最后一档，自动暂停并存档；"
+                           "想接着练就点「开始训练」，或在 grow_plan 里加更大的一档")
             self.set_paused(True)
             self.save()
+            return "暂停"
+        cfg["plateau_last_action"] = self.iteration
+        self.log_event(f"{who}：{action}")
+        self.save()
+        return action
+
+    def grow_network(self, channels, blocks):
+        """把红黑两个网络扩成 channels × blocks（函数不变），换新的优化器，写出新权重让各进程重建网络。"""
+        import copy
+        from model import grow
+        cfg = self.cfg
+        with self.train_lock:
+            for side in (RED, BLACK):
+                ag = self.agents[side]
+                src = copy.deepcopy(ag.net).cpu().float()   # 拷贝一份再扩，出错时原网络不受影响
+                net = grow(src, channels, blocks).to(self.device)
+                ag.net = net.eval()
+                ag.opt = torch.optim.Adam(net.parameters(), lr=cfg["lr_base"], weight_decay=cfg.get("weight_decay", 0.0),
+                                          fused=self.device.type == "cuda")
+            cfg["channels"], cfg["blocks"] = channels, blocks
+            cfg["lr"], cfg["lr_drops"], cfg["warmup_left"] = cfg["lr_base"], 0, cfg.get("grow_warmup", 0)
+            self.write_weights()
 
     def handle(self, msg):
         kind = msg[0]
@@ -523,6 +588,17 @@ class AZTrainer(Trainer):
         t0 = time.time()
         self.phase = "学习更新"
         steps = max(1, min(200, self.new_positions * cfg["replay_ratio"] // cfg["batch"]))
+        if cfg.get("warmup_left", 0) > 0:   # 扩网络后的学习率预热：新优化器没有动量统计，一上来就用全学习率容易把网络带偏
+            total = max(1, cfg.get("grow_warmup", 1))
+            scale = 1.0 - cfg["warmup_left"] / total
+            for ag in self.agents.values():
+                for g in ag.opt.param_groups:
+                    g["lr"] = cfg["lr"] * max(scale, 1.0 / total)
+            cfg["warmup_left"] = max(0, cfg["warmup_left"] - steps)
+            if cfg["warmup_left"] == 0:
+                for ag in self.agents.values():
+                    for g in ag.opt.param_groups:
+                        g["lr"] = cfg["lr"]
         upd = {}
         with self.train_lock:
             for side, key in ((RED, "red"), (BLACK, "black")):
@@ -574,7 +650,10 @@ class AZTrainer(Trainer):
                   "elo": self.ladder.latest(), "elo_pending": self.ladder.pending,
                   "archive_mb": round(self.archive.size_mb(), 1), "discarded_total": self.discarded_total,
                   "snapshots_n": len(self.ladder.available()),
+                  "arch": f"{self.cfg['channels']}×{self.cfg['blocks']}", "next_stage": self.next_stage(),
                   "plateau": {"window": self.cfg.get("plateau_window", 0), "checks": self.cfg.get("plateau_checks"),
+                              "lr_drops": self.cfg.get("lr_drops", 0), "lr_drops_max": self.cfg.get("lr_drops_max", 1),
+                              "last_action": self.cfg.get("plateau_last_action", 0),
                               "strikes": getattr(self, "plateau_strikes", 0),
                               "last": getattr(self, "plateau_last", None)}})
         return s

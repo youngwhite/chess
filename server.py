@@ -298,7 +298,8 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/sfx/delete":
             sfx_delete(body.get("slot", ""))
             return self.send_json({"ok": True, "sfx": sfx_list()})
-        if u.path.startswith("/api/play/") or u.path in ("/api/config", "/api/snapshot", "/api/restore", "/api/elo/run"):
+        if u.path.startswith("/api/play/") or u.path in ("/api/config", "/api/snapshot", "/api/restore", "/api/elo/run",
+                                                       "/api/plateau/step"):
             if session is None:
                 return self.send_json({"error": "只有 MCTS 模式支持这个功能"}, 400)
             try:
@@ -359,6 +360,8 @@ class Handler(SimpleHTTPRequestHandler):
             return session.offer_draw()
         if path == "/api/play/sims":
             return session.set_sims(int(body["sims"]))
+        if path == "/api/plateau/step":   # 手动推进一档：降学习率 → 扩网络 → 暂停（和 Elo 走平时自动做的一样）
+            return {"action": trainer.plateau_step("", manual=True), "status": trainer.status()}
         if path == "/api/config":
             return {"applied": trainer.update_cfg(body), "status": trainer.status()}
         if path == "/api/elo/run":

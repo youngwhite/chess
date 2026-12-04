@@ -13,7 +13,7 @@ import torch
 
 from elo import load_pair
 from mcts import describe_root, search
-from model import Net
+from model import Net, net_from_state
 from xiangqi import BLACK, RED, Game, notation
 
 
@@ -48,12 +48,9 @@ class PlaySession:
         self.net = None
 
     def _snapshot_net(self, side):
-        cfg = self.t.cfg
-        net = Net(cfg["channels"], cfg["blocks"], in_planes=17, value_tanh=True)
         with self.t.train_lock:
             sd = {k: v.detach().cpu() for k, v in self.t.agents[side].net.state_dict().items()}
-        net.load_state_dict(sd)
-        return net.eval()
+        return net_from_state(sd).eval()
 
     # ------------------------------------------------------------ 动作
     def new(self, side, sims, train, snapshot=None):

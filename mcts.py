@@ -14,7 +14,7 @@ import time
 import numpy as np
 import torch
 
-from model import Net, encode
+from model import Net, arch_of, encode, net_from_state
 from xiangqi import BLACK, RED, Game, notation
 
 
@@ -281,7 +281,8 @@ def backup(path, v):
 
 
 # ------------------------------------------------------------------ worker 进程
-def load_weights(nets, path, current):
+def load_weights(nets, path, current, make=None):
+    """weights.pt 更新了就重新加载。make(state_dict) -> 网络：网络结构变了（渐进式扩网络）时用它重建。"""
     try:
         st = os.stat(path)
     except FileNotFoundError:
@@ -292,8 +293,11 @@ def load_weights(nets, path, current):
         ck = torch.load(path, map_location="cpu")
     except Exception:
         return current  # 文件正在写入，下次再试
-    nets[RED].load_state_dict(ck["red"])
-    nets[BLACK].load_state_dict(ck["black"])
+    for sd, key in ((RED, "red"), (BLACK, "black")):
+        if arch_of(ck[key]) != arch_of(nets[sd].state_dict()):
+            nets[sd] = (make or net_from_state)(ck[key])   # 原地替换字典里的网络，SelfPlay 持有同一个字典
+        else:
+            nets[sd].load_state_dict(ck[key])
     return st.st_mtime
 
 
@@ -313,7 +317,8 @@ def worker_main(wid, cfg, weights_path, out_q, run_ev, stop_ev, infer_qs=None):
             torch.cuda.set_per_process_memory_fraction(cfg.get("worker_mem_frac", 0.02))
         nets = {sd: Net(cfg["channels"], cfg["blocks"], in_planes=17, value_tanh=True).to(dev).eval()
                 for sd in (RED, BLACK)}
-    mtime = load_weights(nets, weights_path, None) if nets else None
+    make = None if nets is None else (lambda sd: net_from_state(sd).to(dev).eval())
+    mtime = load_weights(nets, weights_path, None, make) if nets else None
     sp = SelfPlay(nets, cfg, cfg["slots_per_worker"], f"w{wid}", infer=infer)
     last_live = 0.0
     cfg_path = os.path.join(os.path.dirname(weights_path), "live_cfg.json")
@@ -329,7 +334,7 @@ def worker_main(wid, cfg, weights_path, out_q, run_ev, stop_ev, infer_qs=None):
             run_ev.wait(0.5)
             continue
         if nets:
-            mtime = load_weights(nets, weights_path, mtime)
+            mtime = load_weights(nets, weights_path, mtime, make)
         try:   # 网页上调的参数（例如模拟次数）会写进 live_cfg.json
             cm = os.stat(cfg_path).st_mtime
             if cm != cfg_mtime:

@@ -90,7 +90,9 @@ def server_main(cfg, weights_path, req_q, resp_qs, stop_ev, n_clients=None, in_t
     fmt = torch.channels_last if half else torch.contiguous_format
     nets = {sd: Net(cfg["channels"], cfg["blocks"], in_planes=17, value_tanh=True).to(dev).eval()
                 .to(dtype).to(memory_format=fmt) for sd in (RED, BLACK)}
-    mtime = load_weights(nets, weights_path, None)
+    from model import net_from_state
+    make = lambda sd: net_from_state(sd).to(dev).eval().to(dtype).to(memory_format=fmt)   # 网络扩大后按新结构重建
+    mtime = load_weights(nets, weights_path, None, make)
     max_plies, nc_limit = float(cfg["max_plies"]), float(cfg["no_capture"])
     max_reqs = n_clients or len(resp_qs)
     wait = cfg.get("infer_wait_ms", 1.0) / 1000.0
@@ -108,7 +110,7 @@ def server_main(cfg, weights_path, req_q, resp_qs, stop_ev, n_clients=None, in_t
                 if time.time() >= deadline:
                     break
                 time.sleep(0.0002)
-        mtime = load_weights(nets, weights_path, mtime)
+        mtime = load_weights(nets, weights_path, mtime, make)
         for owner in (RED, BLACK):
             grp = [r for r in reqs if r[1] == owner]
             if not grp:
