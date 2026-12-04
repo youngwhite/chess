@@ -364,6 +364,7 @@ class AZTrainer(Trainer):
             return
         flat = p["gain"] < p["err"]
         self.plateau_strikes = getattr(self, "plateau_strikes", 0) + 1 if flat else 0
+        self.plateau_last = dict(p, flat=flat)
         n = cfg["plateau_checks"]
         self.log_event(f"棋力进展：第 {it} 轮比第 {p['ref']} 轮 {p['gain']:+.0f} 分（误差 ±{p['err']:.0f}）"
                        + (f"，不显著（连续 {self.plateau_strikes}/{n} 次）" if flat else "，仍在上涨"))
@@ -572,5 +573,8 @@ class AZTrainer(Trainer):
                   "events": list(self.events)[-12:][::-1],
                   "elo": self.ladder.latest(), "elo_pending": self.ladder.pending,
                   "archive_mb": round(self.archive.size_mb(), 1), "discarded_total": self.discarded_total,
-                  "snapshots_n": len(self.ladder.available())})
+                  "snapshots_n": len(self.ladder.available()),
+                  "plateau": {"window": self.cfg.get("plateau_window", 0), "checks": self.cfg.get("plateau_checks"),
+                              "strikes": getattr(self, "plateau_strikes", 0),
+                              "last": getattr(self, "plateau_last", None)}})
         return s

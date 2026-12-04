@@ -19,6 +19,22 @@ python3 server.py
 - `--algo ppo`：旧的纯策略梯度模式（不搜索），存档在 `runs/default`，可以和 MCTS 模式对比
 - `--host 127.0.0.1`：只允许本机访问（关掉联机对局）；默认 `0.0.0.0`，局域网里的朋友可以连进来下棋
 
+### 后台训练时看进度
+
+不开网页也能看：在这台机器的任意终端（包括 ssh 进来的）运行
+
+```bash
+python3 tools/progress.py
+```
+
+每 5 秒刷新一次：训练状态、实际速度（按下完的对局计算）、损失、胜负比例、Elo 曲线、棋力是否还在上涨、最近的操作日志。`--once` 只打印一次，`-n 10` 改刷新间隔。从自己的电脑上看：
+
+```bash
+ssh -t <训练机> "cd <仓库目录> && python3 tools/progress.py"
+```
+
+棋力不再上涨时会自动暂停：每测完一个 Elo 快照，就和约 `plateau_window`（默认 2000）轮前的快照比较；连续 `plateau_checks`（默认 3）次涨幅都不显著（小于一个标准误），就自动暂停并存档。暂停后重启也保持暂停，在网页上点「开始训练」接着练。两个参数都能在「控制」页调，`plateau_window` 设为 0 就关闭。
+
 ## 文件结构
 
 ```text
@@ -33,6 +49,8 @@ play.py      人机对弈会话
 online.py    联机对局（人对人）：房间、令牌、长轮询、悔棋 / 提和 / 再来一局
 trainer.py   PPO 训练器（也是 az.py 的基类：存档、指标、对随机测试）
 server.py    标准库 HTTP 服务
+infer.py     集中 GPU 推理服务（--worker-device server）
+tools/progress.py  终端里的训练进度面板
 static/      网页
 runs/az/     MCTS 实验目录（结构见下文「存档与日后分析」）
 ```
