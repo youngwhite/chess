@@ -204,11 +204,22 @@ def render(d, url, interval):
             out.append(dim(f"        还有 {pend} 场天梯对战待下"))
     elif d["online"]:
         out.append("Elo     还没有测评结果")
+    an = (st or {}).get("anchor") or {}
+    if an.get("latest"):
+        ar = [r for r in an.get("ratings", [])]
+        la = an["latest"]
+        out.append(f"锚点    第 {la['iter']} 轮：{bold(round(la['elo']))} ±{la['err']:.0f}   "
+                   + dim("以第 %s 轮为 0 分 · 锚点 %s" % (an.get("ref"), ",".join(map(str, an.get("anchors", []))))))
+        out.append(f"        {sparkline([r['elo'] for r in ar])}  " + dim("第 %d–%d 轮（和固定锚点对战，可横向比较）"
+                                                                     % (ar[0]["iter"], ar[-1]["iter"])))
+        if an.get("pending"):
+            out.append(dim(f"        还有 {an['pending']} 场锚点对战待下"))
     if st:
         pl = st.get("plateau") or {}
         if pl.get("window"):
             lp = pl.get("last")
-            rule = "和 %d 轮前比，连续 %d 次不显著上涨算走平" % (pl["window"], pl["checks"])
+            src = "锚点化 Elo，每 %s 轮测一次" % pl.get("anchor_every") if pl.get("source") == "anchor" else "天梯 Elo"
+            rule = "%s；和 %d 轮前比，连续 %d 次不显著上涨算走平" % (src, pl["window"], pl["checks"])
             if lp:
                 verdict = (yellow("不显著（连续 %d/%d 次）" % (pl["strikes"], pl["checks"])) if lp["flat"]
                            else green("仍在上涨"))
@@ -235,7 +246,7 @@ def render(d, url, interval):
         warm = f"（扩网络后预热中，还剩 {c['warmup_left']} 步）" if c.get("warmup_left") else ""
         out.append(f"网络    {bold(st.get('arch', '?'))} · {st['params'] / 1e6:.2f}M 参数 × 2 · 学习率 {c['lr']:g}{warm}")
         out.append(f"参数    replay_ratio {c['replay_ratio']} · 推演 {c['sims']}（快推 {c.get('fast_sims')}，比例 {c.get('fast_prob')}）· "
-                   f"λ {c.get('td_lambda')} · Elo 每 {c.get('elo_every')} 轮")
+                   f"λ {c.get('td_lambda')} · Elo 每 {c.get('elo_every')} 轮 · 锚点每 {c.get('anchor_every')} 轮")
         out.append("")
         out.append("最近事件")
         for e in (st.get("events") or [])[:6]:

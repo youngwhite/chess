@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from archive import Archive, compact_moves
+from anchor import AnchorBoard
 from elo import Ladder, arena_main
 from infer import server_main
 from mcts import worker_main
@@ -57,14 +58,24 @@ AZ_CFG = dict(
     elo_arenas=2,            # 天梯竞技场进程数
     # Elo 走平时的应对：最新快照比 plateau_window 轮前的快照涨幅不显著（< 1 个标准误），连续 plateau_checks 次
     # 就算走平。走平时按顺序：① 学习率乘 lr_decay（每个网络大小最多降 lr_drops_max 次）；② 按 grow_plan 扩大网络
-    # （保持函数不变地加宽 / 加深，学习率恢复 lr_base 并预热 grow_warmup 步）；③ 扩到最后一档还走平就暂停并存档。
+    # （保持函数不变地加宽 / 加深，沿用当前学习率并预热 grow_warmup 步）；③ 扩到最后一档还走平就暂停并存档。
     plateau_window=1000,     # 0 = 关闭
+    # 走平判断用哪种分数："anchor" = 锚点化 Elo（anchor.py，和一组冻结的历史快照对战，刻度固定，推荐）；
+    # "ladder" = 天梯 Elo（只和最近几个快照比，分差会被放大）。锚点还不到 3 个时自动退回天梯。
+    plateau_source="anchor",
+    anchor_every=500,        # 每多少轮拿快照和锚点对战一次
+    anchor_games=10,         # 和每个锚点每种执色下几盘
+    anchor_active=6,         # 每次和最强的几个锚点对战
+    anchor_promote=0.75,     # 打赢最强锚点达到这个得分率，就升为新锚点（刻度随棋力往上延伸）
+    anchors_init="200,500,1500,3000,5000,7000,9000",   # 还没有锚点时，从这些轮次的快照里挑现成的当锚点
     plateau_checks=3,
     lr_base=1e-3,
     lr_decay=0.3,
     lr_drops_max=1,
     grow_plan="64x8,128x8,128x16",   # 通道 x 残差块；加宽只支持整数倍
-    grow_warmup=200,         # 扩网络后学习率从 0 线性升到 lr_base 的训练步数
+    # 扩网络后学习率从 0 线性升回当前学习率的训练步数（每轮约 64 步，3000 步 ≈ 47 轮）。
+    # 曾经扩完把学习率重置成 lr_base=1e-3、只预热 200 步，锚点化 Elo 随后掉了约 300 分，所以改成沿用当前学习率。
+    grow_warmup=3000,
     # 以下是训练过程中的状态，跟着存档走
     lr_drops=0,              # 当前网络大小下已经降过几次学习率
     plateau_last_action=0,   # 最近一次应对（降学习率 / 扩网络）发生在第几轮
@@ -98,6 +109,7 @@ LIVE_PARAMS = {
     "freeze_black": (bool, None, None, "冻结 AI 棋手 B（执黑）的学习：只下棋不学习"),
     "plateau_window": (int, 0, 50000, "Elo 走平检测：和多少轮之前的快照比；0 = 关闭（不降学习率、不扩网络、不暂停）"),
     "plateau_checks": (int, 1, 50, "连续多少次测评都没显著上涨就算走平（走平时依次：降学习率 → 扩网络 → 暂停）"),
+    "anchor_every": (int, 50, 20000, "每多少轮拿快照和固定锚点对战一次（锚点化 Elo，走平判断用它）"),
     "elo_every": (int, 5, 5000, "每多少轮测一次 Elo 天梯：存一个快照并和历史快照对战；训练很快时调大，免得测评跟不上"),
 }
 WORKER_KEYS = ("sims", "temp_plies", "c_puct", "dir_eps", "fast_prob", "fast_sims")
@@ -164,6 +176,7 @@ class AZTrainer(Trainer):
             self.cfg.update(cfg)
         self.train_lock = __import__("threading").Lock()
         self.ladder = Ladder(self.run_dir, self.cfg)
+        self.anchor = AnchorBoard(self.run_dir)
         self.archive = Archive(self.run_dir)
         self.elo_q = self.ctx.Queue()
         self.human_games = 0
@@ -279,6 +292,33 @@ class AZTrainer(Trainer):
             self.log_event(f"手动发起 Elo 测试：第 {self.iteration} 轮 vs " + "、".join(f"第 {j['b']} 轮" for j in jobs))
         return jobs
 
+    def anchor_snapshot(self, it, quiet=False):
+        """把第 it 轮快照派去和锚点对战。还没有锚点时先从现成快照里挑一组，并安排锚点循环赛。"""
+        cfg, board = self.cfg, self.anchor
+        if not cfg.get("anchor_every"):
+            return []
+        jobs = []
+        if len(board.anchors) < 3:
+            want = [int(x) for x in str(cfg.get("anchors_init", "")).split(",") if x.strip()]
+            have = [a for a in want if a < it and os.path.exists(board.elo_path(a))]
+            if len(have) < 3:
+                return []
+            board.init_anchors(have)
+            self.log_event(f"锚点化 Elo：选定锚点 {', '.join(map(str, have))}，先下一轮锚点循环赛")
+        jobs += board.roundrobin_jobs(cfg["anchor_games"], cfg["elo_sims"])
+        if it not in board.anchors and os.path.exists(board.elo_path(it)):
+            jobs += board.make_jobs(it, cfg["anchor_games"], cfg["elo_sims"], cfg.get("anchor_active", 6))
+        for j in jobs:
+            self.elo_q.put(j)
+        if jobs and not quiet:
+            self.log_event(f"锚点化 Elo：第 {it} 轮和 {len(jobs)} 个锚点对战（每个 {2 * cfg['anchor_games']} 盘）")
+        return jobs
+
+    def plateau_source(self):
+        if self.cfg.get("plateau_source") == "anchor" and len(self.anchor.anchors) >= 3:
+            return "anchor"
+        return "ladder"
+
     def start_workers(self):
         self.write_weights()
         self.write_live_cfg()
@@ -293,6 +333,16 @@ class AZTrainer(Trainer):
         backlog = self.ladder.backfill(self.cfg["elo_every"])   # 上次退出时还没下的对战（只存在内存队列里）
         for j in backlog:
             self.elo_q.put(j)
+        if self.cfg.get("anchor_every"):   # 锚点对战同样只存在内存队列里：补上没测完的最新快照和没测过的快照
+            ev = self.anchor.evaluated()
+            todo = [k for k in self.ladder.available()
+                    if k % self.cfg["anchor_every"] == 0 and k not in ev and k not in self.anchor.anchors
+                    and k > max(ev + [0])]
+            if ev:
+                todo = [ev[-1]] + todo
+            n = sum(len(self.anchor_snapshot(k, quiet=True)) for k in todo)
+            if n:
+                self.log_event(f"补测锚点化 Elo：{n} 场对战（第 {', '.join(map(str, todo))} 轮）")
         if backlog:
             self.log_event(f"补测天梯：{len(set(j['a'] for j in backlog))} 个快照之前没测（重启时任务丢失），"
                            f"补发 {len(backlog)} 场对战")
@@ -365,21 +415,28 @@ class AZTrainer(Trainer):
             return
         done = getattr(self, "plateau_done", set())
         self.plateau_done = done
-        if it in done or it != max(self.ladder.ratings, default=None):
-            return   # 只看最新快照；补测的旧快照不算
-        if sum(1 for m in self.ladder.matches if m["a"] == it) < cfg["elo_opponents"]:
-            return   # 这个快照的对战还没下完
-        done.add(it)
-        p = self.ladder.progress(it, window)
+        src = self.plateau_source()
+        if src == "anchor":
+            if it in done or it != max(self.anchor.evaluated(), default=None) or not self.anchor.complete(it):
+                return   # 只看最新的被测快照，且要和锚点全部下完
+            done.add(it)
+            p = self.anchor.progress(it, window)
+        else:
+            if it in done or it != max(self.ladder.ratings, default=None):
+                return   # 只看最新快照；补测的旧快照不算
+            if sum(1 for m in self.ladder.matches if m["a"] == it) < cfg["elo_opponents"]:
+                return   # 这个快照的对战还没下完
+            done.add(it)
+            p = self.ladder.progress(it, window)
         if p is None:
             return
         if p["ref"] < cfg.get("plateau_last_action", 0):
             return   # 刚降过学习率 / 扩过网络：等对照快照也在那之后再判断，免得拿应对之前的棋力比
         flat = p["gain"] < p["err"]
         self.plateau_strikes = getattr(self, "plateau_strikes", 0) + 1 if flat else 0
-        self.plateau_last = dict(p, flat=flat)
+        self.plateau_last = dict(p, flat=flat, source=src)
         n = cfg["plateau_checks"]
-        self.log_event(f"棋力进展：第 {it} 轮比第 {p['ref']} 轮 {p['gain']:+.0f} 分（误差 ±{p['err']:.0f}）"
+        self.log_event(f"棋力进展（{'锚点化 Elo' if src == 'anchor' else '天梯 Elo'}）：第 {it} 轮比第 {p['ref']} 轮 {p['gain']:+.0f} 分（误差 ±{p['err']:.0f}）"
                        + (f"，不显著（连续 {self.plateau_strikes}/{n} 次）" if flat else "，仍在上涨"))
         if flat and self.plateau_strikes >= n:
             self.plateau_strikes = 0
@@ -411,7 +468,7 @@ class AZTrainer(Trainer):
             c, b = self.next_stage()
             old = f"{cfg['channels']}×{cfg['blocks']}"
             self.grow_network(c, b)
-            action = f"网络从 {old} 扩到 {c}×{b}（保持棋力不变），学习率恢复 {cfg['lr']:g} 并预热 {cfg['grow_warmup']} 步"
+            action = f"网络从 {old} 扩到 {c}×{b}（保持棋力不变），沿用学习率 {cfg['lr']:g} 并预热 {cfg['grow_warmup']} 步"
         else:
             self.log_event(f"{who}：已经降过学习率、网络也扩到了计划的最后一档，自动暂停并存档；"
                            "想接着练就点「开始训练」，或在 grow_plan 里加更大的一档")
@@ -434,10 +491,11 @@ class AZTrainer(Trainer):
                 src = copy.deepcopy(ag.net).cpu().float()   # 拷贝一份再扩，出错时原网络不受影响
                 net = grow(src, channels, blocks).to(self.device)
                 ag.net = net.eval()
-                ag.opt = torch.optim.Adam(net.parameters(), lr=cfg["lr_base"], weight_decay=cfg.get("weight_decay", 0.0),
+                ag.opt = torch.optim.Adam(net.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.0),
                                           fused=self.device.type == "cuda")
             cfg["channels"], cfg["blocks"] = channels, blocks
-            cfg["lr"], cfg["lr_drops"], cfg["warmup_left"] = cfg["lr_base"], 0, cfg.get("grow_warmup", 0)
+            # 沿用当前学习率（不重置成 lr_base）；新优化器没有动量统计，靠预热过渡
+            cfg["lr_drops"], cfg["warmup_left"] = 0, cfg.get("grow_warmup", 0)
             self.write_weights()
 
     def handle(self, msg):
@@ -452,6 +510,23 @@ class AZTrainer(Trainer):
             live.update({"id": "live", "label": "实时对局", "iter": self.iteration, "winner": None,
                          "reason": None, "red": "AI", "black": "AI"})
             self.live = live
+        elif kind == "elo" and msg[1].get("kind") == "anchor":
+            job, res = msg[1], msg[2]
+            self.archive.write("anchor", {"time": time.time(), "a": job["a"], "b": job["b"], "sims": job["sims"],
+                                          "games": res["a_red"]["games"] + res["b_red"]["games"]})
+            self.anchor.add_result(job, res)
+            a, b = job["a"], job["b"]
+            sc = (res["a_red"]["red_score"] + res["b_red"]["n"] - res["b_red"]["red_score"]) / \
+                 max(1, res["a_red"]["n"] + res["b_red"]["n"])
+            self.log_event(f"锚点对战：第 {a} 轮 vs 锚点第 {b} 轮，得分 {sc * 100:.0f}%")
+            if a in self.anchor.evaluated() and self.anchor.complete(a):
+                r = self.anchor.rat.get(a)
+                if r:
+                    self.log_event(f"锚点化 Elo：第 {a} 轮 {r[0]:.0f} ± {r[1]:.0f}（以第 {self.anchor.anchors[0]} 轮为 0 分）")
+                if self.anchor.maybe_promote(a, self.cfg.get("anchor_promote", 0.75)):
+                    self.log_event(f"锚点化 Elo：第 {a} 轮打赢了最强锚点，升为新锚点")
+                if self.plateau_source() == "anchor":
+                    self.check_plateau(a)
         elif kind == "elo":
             job, res = msg[1], msg[2]
             self.archive.write("elo", {"time": time.time(), "a": job["a"], "b": job["b"], "sims": job["sims"],
@@ -461,7 +536,8 @@ class AZTrainer(Trainer):
             if r:
                 self.log_event(f"Elo 测试：第 {job['a']} 轮 vs 第 {job['b']} 轮，得分 "
                                f"{self.ladder.matches[-1]['a_score'] * 100:.0f}%；A {r[0]:.0f}，B {r[2]:.0f}")
-            self.check_plateau(job["a"])
+            if self.plateau_source() == "ladder":
+                self.check_plateau(job["a"])
         elif kind == "discard":
             self.discard_pending += msg[2]
             self.discarded_total += msg[2]
@@ -470,6 +546,9 @@ class AZTrainer(Trainer):
         elif kind == "elo_aborted":
             job = msg[1]
             self.log_event(f"训练暂停：Elo 测试（第 {job['a']} 轮 vs 第 {job['b']} 轮）下到一半，整场作废，恢复后重下")
+        elif kind == "elo_error" and msg[1].get("kind") == "anchor":
+            self.anchor.drop(msg[1])
+            self.log_event(f"锚点对战失败（第 {msg[1]['a']} 轮 vs 第 {msg[1]['b']} 轮）：{msg[2]}")
         elif kind == "elo_error":
             self.ladder.pending = max(0, self.ladder.pending - 1)
             self.log_event(f"Elo 测试失败（第 {msg[1]['a']} 轮 vs 第 {msg[1]['b']} 轮）：{msg[2]}")
@@ -627,8 +706,11 @@ class AZTrainer(Trainer):
         }
         self.window = []
         self.new_positions = 0
-        if self.iteration % cfg["elo_every"] == 0:
+        anchor_due = cfg.get("anchor_every") and self.iteration % cfg["anchor_every"] == 0
+        if self.iteration % cfg["elo_every"] == 0 or anchor_due:
             self.elo_snapshot()
+        if anchor_due:
+            self.anchor_snapshot(self.iteration)
         if self.iteration % cfg["eval_every"] == 0:
             self.phase = "测试：网络直觉对随机"
             entry["eval"] = self.evaluate()
@@ -648,12 +730,14 @@ class AZTrainer(Trainer):
                                   for k, (t, lo, hi, d) in LIVE_PARAMS.items()},
                   "events": list(self.events)[-12:][::-1],
                   "elo": self.ladder.latest(), "elo_pending": self.ladder.pending,
+                  "anchor": self.anchor.state(),
                   "archive_mb": round(self.archive.size_mb(), 1), "discarded_total": self.discarded_total,
                   "snapshots_n": len(self.ladder.available()),
                   "arch": f"{self.cfg['channels']}×{self.cfg['blocks']}", "next_stage": self.next_stage(),
                   "plateau": {"window": self.cfg.get("plateau_window", 0), "checks": self.cfg.get("plateau_checks"),
                               "lr_drops": self.cfg.get("lr_drops", 0), "lr_drops_max": self.cfg.get("lr_drops_max", 1),
                               "last_action": self.cfg.get("plateau_last_action", 0),
+                              "source": self.plateau_source(), "anchor_every": self.cfg.get("anchor_every"),
                               "strikes": getattr(self, "plateau_strikes", 0),
                               "last": getattr(self, "plateau_last", None)}})
         return s
