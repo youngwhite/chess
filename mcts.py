@@ -51,6 +51,9 @@ def leaf_status(g):
     """叶子终局判定，返回走子方视角的价值；未结束返回 None。"""
     if not g.legal_moves():
         return -1.0
+    rep = g.repetition()
+    if rep:
+        return float(rep[0] * g.side)   # 长将：被将的一方（此刻走子方）胜 → +1；重复判和 → 0
     if g.ply >= g.max_plies or g.no_capture >= g.no_capture_limit:
         return 0.0
     return None

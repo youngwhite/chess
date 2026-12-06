@@ -216,6 +216,8 @@ function drawPosition() {
 const sound = { on: true, ctx: null };
 
 // ---------------------------------------------------------------- 游戏设置（保存在本浏览器）
+// 终局方式（和 xiangqi.Game.status 的 reason 对应）
+const END_REASONS = ["将死", "困毙", "长将判负", "超步数", "无吃子", "重复局面"];
 const DEFAULT_PREFS = { pieceStyle: "contrast", sfxSource: "wood", sound: true, voice: true, volume: 100, arrows: true, speed: 600, side: 1, sims: 200, train: true };
 const prefs = (() => {
   let saved = {};
@@ -1138,8 +1140,8 @@ function initCharts() {
     { label: "吃子次数/盘", borderColor: C_ORANGE, yAxisID: "y1" },
   ], { scales: { y1: { position: "right", grid: { display: false } } } });
   charts.reason = new Chart($("#chReason"), {
-    type: "bar", data: { labels: [], datasets: ["将死", "困毙", "超步数", "无吃子"].map((r, i) => ({
-      label: r, data: [], backgroundColor: [C_RED, C_ORANGE, C_DRAW, "#d9cbb5"][i], stack: "s" })) },
+    type: "bar", data: { labels: [], datasets: END_REASONS.map((r, i) => ({
+      label: r, data: [], backgroundColor: [C_RED, C_ORANGE, "#8e5ea2", C_DRAW, "#d9cbb5", "#9fb7c9"][i], stack: "s" })) },
     options: { animation: false, maintainAspectRatio: false, plugins: { legend: { labels: { boxWidth: 12, font: {} } } },
       scales: { x: { stacked: true, ticks: { maxTicksLimit: 8 } }, y: { stacked: true, max: 1, ticks: { callback: v => v * 100 + "%" } } } },
   });
@@ -1165,7 +1167,7 @@ function renderCurves() {
   const groups = [];
   for (let i = 0; i < h.length; i += 5) groups.push(h.slice(i, i + 5));
   charts.reason.data.labels = groups.map(g => g[0].iter);
-  ["将死", "困毙", "超步数", "无吃子"].forEach((r, k) => {
+  END_REASONS.forEach((r, k) => {
     charts.reason.data.datasets[k].data = groups.map(g => {
       const tot = g.reduce((s, x) => s + Object.values(x.reasons).reduce((a, b) => a + b, 0), 0);
       return g.reduce((s, x) => s + (x.reasons[r] || 0), 0) / tot;

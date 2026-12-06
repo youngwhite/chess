@@ -13,8 +13,9 @@
    另加两个最低的板模态（一百多到两百多赫兹），决定“厚实”。
 4. 撞击瞬间的“咔”：碰撞力的变化率经过高通，是耳朵听到的那一下尖锐起音。
 
-吃子：同样一声，但更用力（力更大、接触稍长，棋盘低频更多），并且同一瞬间还有两枚棋子相碰的振动，
-所以更重、更“炸”，但仍然是一声。
+吃子：要和落子一听就分得开，所以是前后两下——
+1. “咔”：拿起的棋子先磕到被吃的棋子上。只有两枚棋子的振动，没有棋盘，音高更高、更硬、更短；
+2. 隔约 50 毫秒，再重重“啪”在棋盘上：比落子更用力，棋盘低频更多，更沉。
 """
 import os
 import wave
@@ -102,6 +103,28 @@ def hit(rng, *, contact_ms, force, piece_base, piece_gain, board_gain, low, snap
     return y
 
 
+def clack(rng, n):
+    """两枚棋子相撞的“咔”：两个木圆片的高频振动，接触极短，没有棋盘。"""
+    base = rng.uniform(2900, 3300)
+    ir = piece_ir(n, rng, base) + 0.8 * piece_ir(n, rng, base * rng.uniform(1.1, 1.18))
+    c = contact(rng.uniform(0.25, 0.35) / 1000, 1.0)
+    y = np.convolve(c, ir)[:n]
+    y += 0.6 * band_noise(n, 4000, 12000, rng) * np.exp(-t_axis(n) / 0.002) * np.abs(y).max()
+    return y / (np.abs(y).max() + 1e-12)
+
+
+def capture(rng):
+    """吃子：先“咔”（两子相撞），隔约 50 毫秒再重重“啪”在棋盘上。"""
+    n = int(LEN * SR)
+    slam = hit(rng, contact_ms=rng.uniform(0.9, 1.2), force=1.8, piece_base=rng.uniform(1750, 1950),
+               piece_gain=0.55, board_gain=1.35, low=2.0, snap=0.4)
+    gap = int(rng.uniform(0.045, 0.06) * SR)
+    y = np.zeros(gap + n)
+    y[:n] += 0.75 * clack(rng, n)
+    y[gap:] += slam
+    return y
+
+
 def save(path, y, peak):
     y = y / (np.abs(y).max() + 1e-12) * peak
     data = (y * 32767).astype("<i2").tobytes()
@@ -140,9 +163,7 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     move = lambda rng: hit(rng, contact_ms=rng.uniform(0.55, 0.8), force=1.0, piece_base=rng.uniform(2050, 2350),
                            piece_gain=0.55, board_gain=1.0, low=1.0, snap=0.35)
-    cap = lambda rng: hit(rng, contact_ms=rng.uniform(0.8, 1.1), force=1.5, piece_base=rng.uniform(1850, 2100),
-                          piece_gain=0.6, board_gain=1.25, low=1.6, snap=0.45, extra_piece=0.45)
-    for name, make, lo, hi, peak in [("move", move, 1750, 2100, 0.80), ("capture", cap, 1300, 1650, 0.95)]:
+    for name, make, lo, hi, peak in [("move", move, 1750, 2100, 0.80), ("capture", capture, 2500, 2850, 0.95)]:
         for i, (y, c, d) in enumerate(pick(make, lo, hi)):
             save(os.path.join(OUT, f"{name}_{i + 1}.wav"), y, peak)
             print(f"{'落子' if name == 'move' else '吃子'} {i + 1}: 频谱重心 {c:.0f}Hz，-40dB 衰减 {d:.0f}ms")
