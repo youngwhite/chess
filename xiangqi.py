@@ -22,7 +22,7 @@ import random as _random
 _zr = _random.Random(20261206)
 ZOBRIST = [[_zr.getrandbits(64) for _ in range(15)] for _ in range(90)]   # 下标 piece + 7
 Z_SIDE = _zr.getrandbits(64)
-REPEAT_LIMIT = 3   # 同一局面（同一方走）第 3 次出现时判定
+REPEAT_LIMIT = 3   # 同一局面（同一方走）不许第 3 次出现：会造成第 3 次重复的着法不合法
 
 
 def board_hash(board, side):
@@ -218,8 +218,27 @@ class Game:
             if not is_attacked(board, ksq, -side):
                 res.append(m)
             board[fr], board[to] = p, cap
+        res = self._no_third_repeat(res)
         self._legal = res
         return res
+
+    def _no_third_repeat(self, moves):
+        """禁止第三次重复：走完会让同一局面（同一方走）第 REPEAT_LIMIT 次出现的着法不合法，必须变着。
+        万一所有着法都会造成重复，就不禁（走完由 repetition() 判：长将判负，否则判和）。"""
+        keys = self.keys
+        if len(keys) < 4:
+            return moves
+        board, h0, need = self.board, keys[-1] ^ Z_SIDE, REPEAT_LIMIT - 1
+        out = []
+        for m in moves:
+            fr, to = divmod(m, 90)
+            if board[to]:                  # 吃子后的局面以前不可能出现过
+                out.append(m)
+                continue
+            p = board[fr]
+            if keys.count(h0 ^ ZOBRIST[fr][p + 7] ^ ZOBRIST[to][p + 7]) < need:
+                out.append(m)
+        return out or moves
 
     def push(self, m):
         fr, to = divmod(m, 90)
@@ -245,6 +264,7 @@ class Game:
 
     def repetition(self):
         """同一局面（同一方走）第 REPEAT_LIMIT 次出现时判定，返回 (winner, reason)；否则 None。
+        正常情况下第三次重复的着法已经被 legal_moves 禁掉了，只有所有着法都会重复时才会走到这里。
         看最近一次重复的那个循环：一方每步都在将军、另一方不是 → 长将方判负；否则判和。
         （只管长将；长捉等更细的规则没有实现，按和棋处理。）"""
         keys, n = self.keys, len(self.keys)
