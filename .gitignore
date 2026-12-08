@@ -7,3 +7,4 @@ azure_speech.json
 .tunnel_url
 .claude/
 .DS_Store
+dist/

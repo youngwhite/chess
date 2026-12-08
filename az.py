@@ -348,6 +348,7 @@ class AZTrainer(Trainer):
                            f"补发 {len(backlog)} 场对战")
         infer_qs = [None] * self.cfg["workers"]
         if self.cfg.get("worker_device") == "server":   # 集中 GPU 推理服务（infer.py）
+            self.cfg.setdefault("infer_device", self.device.type)   # 和训练用同一种设备（cuda / mps / cpu）
             nw, ns = self.cfg["workers"], max(1, self.cfg.get("infer_servers", 1))
             req_qs = [self.ctx.Queue() for _ in range(ns)]
             resp_qs = [self.ctx.Queue() for _ in range(nw)]

@@ -413,7 +413,10 @@ class Trainer:
         self.game_seq = ck.get("game_seq", 0)
         for side, key in ((RED, "red"), (BLACK, "black")):
             self.agents[side].net.load_state_dict(ck[key]["net"])
-            self.agents[side].opt.load_state_dict(ck[key]["opt"])
+            if "opt" in ck[key]:
+                self.agents[side].opt.load_state_dict(ck[key]["opt"])
+            else:   # 精简存档（绿色版）不带优化器状态：新 Adam 没有动量统计，先预热一段
+                self.cfg["warmup_left"] = max(self.cfg.get("warmup_left", 0), self.cfg.get("grow_warmup", 0))
         lp = os.path.join(self.run_dir, "log.json")
         if os.path.exists(lp):
             with open(lp) as f:

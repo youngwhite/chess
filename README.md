@@ -57,6 +57,15 @@ curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8000/a
 
 `plateau_window`、`plateau_checks` 能在「控制」页实时调。`plateau_window` 设为 0 就全部关闭：不降学习率、不扩网络、不暂停。暂停后重启也保持暂停，在网页上点「开始训练」接着练。
 
+### 绿色版（解压双击就能跑）
+
+```bash
+python tools/build_portable.py --run runs/az_regrow            # 通用版：Windows x64 + macOS Apple 芯片，一个 zip
+python tools/build_portable.py --run runs/az_regrow macos-arm64  # 也可以单独打某个平台
+```
+
+输出在 `dist/`。包里带独立的便携 Python（python-build-standalone）、PyTorch、NumPy、项目代码和当前网络（只带网络权重，不带优化器状态和历史快照，换机器接着训练时先预热 3000 步）。解压后 Windows 双击 `start_windows.bat`，Mac 右键 `start_mac.command` → 打开。启动器 `launch.py` 自动选设备：Apple 芯片用 GPU（MPS），有 NVIDIA 显卡且带 CUDA 版 PyTorch 时用 CUDA，否则用 CPU；通用版里 Windows 带的是 CPU 版 PyTorch。训练默认不自动开始，网页上点「开始训练」。
+
 ## 文件结构
 
 ```text
@@ -75,6 +84,8 @@ server.py    标准库 HTTP 服务
 infer.py     集中 GPU 推理服务（--worker-device server）
 tools/progress.py  终端里的训练进度面板
 tools/anchor_elo.py  锚点化 Elo 的离线批量补测和报告
+launch.py    一键启动：按硬件自动选设备（CUDA / Apple GPU / CPU）和并行方式，再启动 server.py
+tools/build_portable.py  打绿色版（便携 Python + PyTorch + 代码 + 当前网络）
 static/      网页
 runs/az/     MCTS 实验目录（结构见下文「存档与日后分析」）
 ```
