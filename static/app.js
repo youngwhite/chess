@@ -851,10 +851,13 @@ function playMoveSound(mv, g = st.game) {
   const ctx = audioCtx();
   if (!ctx || ctx.state !== "running") return;   // 页面还没被点击过：浏览器不允许出声
   if (!sound.bus) sound.bus = makeBus(ctx);
-  const t = ctx.currentTime + 0.01;
+  // 排队：AI 回棋往往只要零点几秒，紧跟在你的落子声后面会叠成一声（AI 吃子就像没声音），
+  // 所以上一声还没放完时，这一声往后挪到它之后再响
+  const now = ctx.currentTime + 0.01;
+  const t = Math.min(Math.max(now, sound.nextAt || 0), now + 0.4);   // 最多往后挪 0.4 秒，连走很快时不越排越晚
   // 落子 / 吃子：有录音用录音，没有就用内置音效
-  if (mv.cap) sfxCapture(ctx, t, sound.bus);
-  else sfxMove(ctx, t, sound.bus);
+  const dur = mv.cap ? sfxCapture(ctx, t, sound.bus) : sfxMove(ctx, t, sound.bus);
+  sound.nextAt = t + Math.min(0.45, Math.max(0.25, dur || 0.3));
   const after = 0.12;
   const isLast = g && g.moves && g.moves.length && g.moves[g.moves.length - 1] === mv;
   const mate = mv.mate || (isLast && (g.reason === "将死" || g.reason === "困毙"));
