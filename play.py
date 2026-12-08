@@ -121,10 +121,10 @@ class PlaySession:
             return self.state()
 
     def resign(self):
-        """弃局：直接认输，记为 AI 胜。"""
+        """认输：记为 AI 胜。"""
         with self.lock:
             if self.game is not None and not self.finished:
-                self._finish(-self.human_side, "弃局")
+                self._finish(-self.human_side, "认输")
             return self.state()
 
     def offer_draw(self):

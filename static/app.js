@@ -1321,6 +1321,7 @@ async function poll() {
 }
 
 // ---------------------------------------------------------------- 赢棋：草书“胜”盖住棋盘
+// “弃局”是旧存档里认输的写法
 const WIN_SEAL = { "认输": "对手认输", "弃局": "对手认输", "将死": "一步绝杀", "困毙": "困毙取胜", "议和": "" };
 function showVictory(reason, sub) {
   $("#vSeal").textContent = WIN_SEAL[reason] || reason || "获胜";
@@ -1337,7 +1338,7 @@ function applyPlayState(ps, aiJustMoved = false) {
   if (!ps.active) return;
   const prev = st.play;
   if (prev && prev.game && prev.game.gid === ps.game.gid && !prev.finished && ps.finished && ps.winner === ps.human_side) {
-    showVictory(ps.reason, ps.reason === "弃局" ? "AI 认输了" : `你执${ps.human_side === RED ? "红" : "黑"}战胜了 ${AI_NAME[-ps.human_side]}`);
+    showVictory(ps.reason, (ps.reason === "认输" || ps.reason === "弃局") ? "AI 认输了" : `你执${ps.human_side === RED ? "红" : "黑"}战胜了 ${AI_NAME[-ps.human_side]}`);
   }
   if (!ps.finished) hideVictory();
   st.play = ps;
@@ -1541,7 +1542,7 @@ async function playPost(path, body = {}) {
   return api(path, { method: "POST", body: JSON.stringify(body) });
 }
 
-// 棋盘下方的对局操作栏：对局中是 悔棋 / 提和 / 弃局，结束后显示结果；新对局 / 返回 一直在
+// 棋盘下方的对局操作栏：对局中是 悔棋 / 提和 / 认输，结束后显示结果；新对局 / 返回 一直在
 function renderPlayBar() {
   const ps = st.play;
   const on = (st.mode === "play" && ps) || st.thinking;
@@ -1786,7 +1787,7 @@ function bind() {
   $("#playResume").onclick = async () => enterPlay(await api("/api/play"));
   $("#btnUndo").onclick = async () => applyPlayState(await playPost("/api/play/undo"));
   $("#btnResign").onclick = async () => {
-    if (!confirm("确定弃局？这盘棋会记为你输。")) return;
+    if (!confirm("确定认输？这盘棋会记为你输。")) return;
     applyPlayState(await playPost("/api/play/resign"));
   };
   $("#btnDraw").onclick = async () => {

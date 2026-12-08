@@ -31,6 +31,15 @@ from model import encode_batch
 from trainer import DEFAULT_CFG, Trainer
 from xiangqi import BLACK, N_ACTIONS, RED
 
+# 红黑镜像：第 r 行 ↔ 第 9−r 行（列不变），棋子红黑对调。象棋规则对这个变换完全对称，
+# 镜像后的局面和原局面是同一个局面，只是轮到另一种颜色走，着法也按格子一一对应。
+MIRROR_SQ = np.array([(9 - sq // 9) * 9 + sq % 9 for sq in range(90)], np.int64)
+MIRROR_MOVE = (MIRROR_SQ[:, None] * 90 + MIRROR_SQ[None, :]).reshape(-1)   # move = from*90+to
+
+
+def mirror_board(board):
+    return -np.asarray(board).reshape(10, 9)[::-1].reshape(90)
+
 AZ_CFG = dict(
     DEFAULT_CFG,
     side_plane=True, value_tanh=True,
@@ -46,12 +55,18 @@ AZ_CFG = dict(
     train_every=4096,        # 每攒多少个新局面训练一次（= 一轮）
     batch=256,
     replay_ratio=4,          # 每个新局面平均被训练几次
-    opp_weight=0.5,          # 对手局面的策略损失权重
+    opp_weight=0.5,          # 对手局面只有实际着法（快推的步）时，“预测对手走法”的权重
+    opp_pi_weight=1.0,       # 对手局面有搜索结果时，按它的完整着法分布学的权重（两个网络都学到对方的经验）
+    mirror_prob=0.5,         # 红黑镜像：训练样本有这么大概率上下翻转、红黑对调，红方的经验当黑方的用，反之亦然
     td_lambda=0.9,           # 事后回顾的折扣：1 = 只看最终胜负，越小越信任“几步后的判断”
     eval_every=5,
     eval_games=16,
     save_every=5,
     human_repeat=4,          # 人机对局在回放池里放几份（人下的棋很少，放大它的影响）
+    human_learn_steps=16,    # 训练没开时（例如绿色版只用来下棋），下完一盘计入训练的棋就马上学几步（每个网络），再存档；
+                             # 人赢了的那盘学两倍步数：AI 输掉的套路要尽快补上，免得同一招一直能赢
+    human_learn_lr=1e-4,     # 这几步用的学习率（比自我对弈训练大，改得快）
+    human_learn_batch=64,    # 这几步的批次大小（小一点，CPU 上也只要十几秒；学的时候开新对局要等它学完）
     freeze_red=False,        # 冻结：该方只下棋、不学习
     freeze_black=False,
     elo_every=20,            # 每多少轮做一次 Elo 天梯测试
@@ -102,9 +117,12 @@ LIVE_PARAMS = {
     "dir_eps": (float, 0.0, 1.0, "根节点噪声比例：自我对弈的探索力度"),
     "lr": (float, 1e-5, 1e-2, "学习率"),
     "td_lambda": (float, 0.0, 1.0, "事后回顾 λ：1 = 只看最终胜负，越小越信任几步后的判断"),
-    "opp_weight": (float, 0.0, 2.0, "学习“预测对手走法”的权重"),
+    "opp_weight": (float, 0.0, 2.0, "对手局面只有实际着法时，学习“预测对手走法”的权重"),
+    "opp_pi_weight": (float, 0.0, 2.0, "对手局面按对方的完整搜索结果学的权重：两个网络都学到对方的经验"),
+    "mirror_prob": (float, 0.0, 1.0, "红黑镜像的比例：样本上下翻转、红黑对调，红黑双方的经验互通；0 = 不镜像"),
     "replay_ratio": (int, 1, 16, "每个新局面平均被训练几次"),
     "human_repeat": (int, 1, 32, "人机对局在回放池里的份数"),
+    "human_learn_steps": (int, 0, 200, "训练没开时，下完一盘计入训练的人机对局就马上学几步；0 = 不学，等开始训练再说"),
     "freeze_red": (bool, None, None, "冻结 AI 棋手 A（执红）的学习：只下棋不学习"),
     "freeze_black": (bool, None, None, "冻结 AI 棋手 B（执黑）的学习：只下棋不学习"),
     "plateau_window": (int, 0, 50000, "Elo 走平检测：和多少轮之前的快照比；0 = 关闭（不降学习率、不扩网络、不暂停）"),
@@ -277,6 +295,46 @@ class AZTrainer(Trainer):
                           "winner": winner, "reason": reason, "plies": len(record), "moves": list(record),
                           "red": "人" if human_side == RED else "AI", "black": "人" if human_side == BLACK else "AI"})
         self.log_event(f"人机对局计入训练（人执{'红' if human_side == RED else '黑'}，{res}，{len(record)} 步 × {self.cfg['human_repeat']} 份）")
+        if not self.running.is_set() and self.cfg.get("human_learn_steps", 0) > 0:
+            fresh = [(b, s, pl, nc, mv, pi, a, z) for (b, s, pl, nc, mv, pi, a, _), z in zip(positions, targets)]
+            import threading
+            threading.Thread(target=self.learn_from_human, args=(fresh, winner == human_side),
+                             daemon=True).start()
+
+    def learn_from_human(self, fresh, human_won=False):
+        """训练没开时（例如绿色版只用来下棋）：下完一盘就拿这盘棋马上学几步，再存档。
+        每个批次一半是这盘棋的局面、一半是回放池里的旧局面，免得只盯着这一盘学偏。"""
+        class Mix:
+            def __init__(self, a, b):
+                self.a, self.b = a, b
+
+            def sample(self, n):
+                k = n if not len(self.b) else n // 2
+                out = [self.a[i] for i in np.random.randint(len(self.a), size=k)]
+                return out + (self.b.sample(n - k) if n > k else [])
+        steps = self.cfg["human_learn_steps"] * (2 if human_won else 1)
+        t0 = time.time()
+        try:
+            mix = Mix(fresh, self.replay)
+            with self.train_lock:
+                for side, key in ((RED, "red"), (BLACK, "black")):
+                    if self.cfg["freeze_" + key]:
+                        continue
+                    groups = self.agents[side].opt.param_groups
+                    saved = [g["lr"] for g in groups]
+                    for g in groups:
+                        g["lr"] = self.cfg.get("human_learn_lr", saved[0])
+                    try:
+                        self.train_agent(side, steps, source=mix, batch=self.cfg.get("human_learn_batch"))
+                    finally:
+                        for g, lr in zip(groups, saved):
+                            g["lr"] = lr
+                self.write_weights()
+            self.save()
+            self.log_event(f"训练没开：拿刚才这盘棋学了 {steps} 步（每个网络{'，你赢了这盘，加倍' if human_won else ''}），"
+                           f"用时 {time.time() - t0:.1f} 秒，已存档")
+        except Exception as e:
+            self.log_event(f"拿刚才这盘棋学习时出错：{e}")
 
     def elo_snapshot(self, manual=False):
         """存一个天梯快照并派发对战任务给竞技场进程。"""
@@ -589,37 +647,43 @@ class AZTrainer(Trainer):
         return sum(p for _, p in list(self.speed)[1:]) / max(span, 1e-6)
 
     # -------------------------------------------------------------- 训练
-    def _make_batch(self, side, n):
+    def _make_batch(self, side, n, source=None):
         """在 CPU 上只准备紧凑数组（局面编码 + 稀疏的策略目标），稠密矩阵到 GPU 上再展开。"""
         cfg = self.cfg
-        batch = self.replay.sample(n)
-        boards = np.stack([b[0] for b in batch])
-        sides = np.array([b[1] for b in batch])
+        batch = (source or self.replay).sample(n)
+        # 红黑镜像：一部分样本上下翻转、红黑对调（价值目标是走子方视角，不用变）
+        flip = np.random.random(len(batch)) < cfg.get("mirror_prob", 0.0)
+        boards = np.stack([mirror_board(b[0]) if f else b[0] for b, f in zip(batch, flip)])
+        sides = np.array([-b[1] if f else b[1] for b, f in zip(batch, flip)])
+        mv_list = [MIRROR_MOVE[np.asarray(b[4], np.int64)] if f else np.asarray(b[4], np.int64)
+                   for b, f in zip(batch, flip)]
+        acts = np.array([MIRROR_MOVE[b[6]] if f else b[6] for b, f in zip(batch, flip)], np.int64)
         x = encode_batch(boards, sides, np.array([b[2] for b in batch], np.float32),
                          np.array([b[3] for b in batch], np.float32), cfg["max_plies"], cfg["no_capture"])
         own = sides == side
         has_pi = np.array([b[5] is not None for b in batch])
-        # 快速推演的步：推得太浅，不拿来学自己的策略（价值照学）
-        w = np.where(own, np.where(has_pi, 1.0, 0.0), cfg["opp_weight"]).astype(np.float32)
-        counts = np.array([len(b[4]) for b in batch])
+        # 有搜索结果的局面（不管哪一方走的）：按完整着法分布学；对方的局面权重 opp_pi_weight
+        # 快速推演的步没有搜索结果：自己的不学策略（推得太浅），对方的只学“它实际走了哪步”
+        w = np.where(has_pi, np.where(own, 1.0, cfg.get("opp_pi_weight", 1.0)),
+                     np.where(own, 0.0, cfg["opp_weight"])).astype(np.float32)
+        counts = np.array([len(m) for m in mv_list])
         rows = np.repeat(np.arange(n), counts)
-        moves = np.concatenate([b[4] for b in batch]).astype(np.int64)
-        # 自己走的局面：目标 = 搜索访问分布；对手走的局面：目标 = 对手实际走的那步（one-hot）
-        tv = np.concatenate([b[5] if (o and b[5] is not None) else np.zeros(len(b[4]), np.float32)
-                             for b, o in zip(batch, own)]).astype(np.float32)
-        opp = np.flatnonzero(~own)
-        opp_act = np.array([batch[k][6] for k in opp], np.int64)
+        moves = np.concatenate(mv_list)
+        tv = np.concatenate([b[5] if b[5] is not None else np.zeros(len(b[4]), np.float32)
+                             for b in batch]).astype(np.float32)
+        opp = np.flatnonzero(~has_pi)          # 没有搜索结果的局面：目标 = 实际走的那步（one-hot）
+        opp_act = acts[opp]
         z = np.array([b[7] for b in batch], np.float32)
         return x, own, w, rows, moves, tv, opp, opp_act, z
 
-    def train_agent(self, side, steps):
+    def train_agent(self, side, steps, source=None, batch=None):
         cfg, dev = self.cfg, self.device
         agent = self.agents[side]
         agent.net.train()
         stats = collections.defaultdict(list)    # 每步的统计留在 GPU 上，最后一次性取回（避免每步同步）
         nan = torch.tensor(float("nan"), device=dev)
         for _ in range(steps):
-            x, own, w, rows, moves, tv, opp, opp_act, z = self._make_batch(side, cfg["batch"])
+            x, own, w, rows, moves, tv, opp, opp_act, z = self._make_batch(side, batch or cfg["batch"], source)
             n = len(z)
             xt = torch.from_numpy(x).to(dev, non_blocking=True)
             rt = torch.from_numpy(rows).to(dev, non_blocking=True)
