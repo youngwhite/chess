@@ -142,7 +142,7 @@
     </div>
   </div>
 
-  <!-- 棋盘下方固定两行：第一行（对弈时是悔棋 / 提和 / 弃局，观战时是本局信息），第二行是回放控制 -->
+  <!-- 棋盘下方固定两行：第一行（对弈时是悔棋 / 提和 / 认输，观战时是本局信息），第二行是回放控制 -->
   <div class="board-controls">
     <div class="ctl-row">
       <div class="infobar" id="infoBar"><span class="mode-tag" id="pausedBadge" style="display:none"></span><span id="infoText">—</span></div>
@@ -153,7 +153,7 @@
         </span>
         <button id="btnUndo" class="in-game" title="退回到你上一步之前">↶ 悔棋</button>
         <button id="btnDraw" class="in-game" title="向 AI 提议和棋，AI 根据自己的局面评估决定是否同意">🤝 提和</button>
-        <button id="btnResign" class="in-game" title="放弃这盘棋，记为你输">🏳 弃局</button>
+        <button id="btnResign" class="in-game" title="放弃这盘棋，记为你输">🏳 认输</button>
         <button class="open-setup" title="重新选择执子，开始新的一盘">🔄 新对局</button>
         <button id="btnLeave" title="回到训练观战">↩ 返回</button>
       </div>
@@ -220,7 +220,7 @@
           <div class="cg-t">价值损失</div><div class="cg-c"><canvas id="chVL"></canvas></div></div>
         <div class="cg" title="平均对局步数与每盘吃子次数">
           <div class="cg-t">步数 / 吃子</div><div class="cg-c"><canvas id="chLen"></canvas></div></div>
-        <div class="cg" title="将死、困毙、超步数、无吃子各占的比例">
+        <div class="cg" title="将死、困毙、长将判负、超步数、无吃子、重复局面各占的比例">
           <div class="cg-t">终局方式</div><div class="cg-c"><canvas id="chReason"></canvas></div></div>
       </div>
     </div>

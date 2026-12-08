@@ -58,7 +58,9 @@ class Agent:
         sp = cfg.get("side_plane", False)
         self.net = Net(cfg["channels"], cfg["blocks"], in_planes=17 if sp else 16,
                        value_tanh=cfg.get("value_tanh", False)).to(device)
-        self.opt = torch.optim.Adam(self.net.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.0))
+        # CUDA 上用 fused Adam：非 fused 版本每步对每个参数做一次 GPU 同步，训练慢一倍多
+        self.opt = torch.optim.Adam(self.net.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0.0),
+                                    fused=device.type == "cuda")
 
     def masked_logp(self, logits, legals):
         mask = torch.full_like(logits, -1e9)
@@ -79,6 +81,7 @@ class Trainer:
         self.run_dir = run_dir
         os.makedirs(run_dir, exist_ok=True)
         self.device = pick_device(device)
+        self._arch_from_ckpt()
         self.agents = {RED: Agent(RED, "红方 AI", self.cfg, self.device),
                        BLACK: Agent(BLACK, "黑方 AI", self.cfg, self.device)}
         self.iteration = 0
@@ -385,13 +388,23 @@ class Trainer:
         if self.iteration % self.cfg.get("full_ckpt_every", 100) == 0 and self.iteration:
             torch.save(ck, os.path.join(self.run_dir, f"ckpt_{self.iteration:05d}.pt"))
 
+    def _arch_from_ckpt(self):
+        """存档里的网络结构优先（渐进式扩网络后，结构可能已和默认配置不同）。"""
+        p = os.path.join(self.run_dir, "ckpt.pt")
+        if not os.path.exists(p):
+            return
+        from model import arch_of
+        ck = torch.load(p, map_location="cpu")
+        ch, bl, _ = arch_of(ck["red"]["net"])
+        self.cfg["channels"], self.cfg["blocks"] = ch, bl
+
     def load(self):
         p = os.path.join(self.run_dir, "ckpt.pt")
         if not os.path.exists(p):
             return
         ck = torch.load(p, map_location=self.device)
         saved = ck.get("cfg", {})
-        for k in self.LIVE_KEYS:      # 网页上调过的参数在重启后保留
+        for k in self.LIVE_KEYS + getattr(self, "STATE_KEYS", ()):   # 网页上调过的参数、训练状态在重启后保留
             if k in saved:
                 self.cfg[k] = saved[k]
         self.iteration = ck["iteration"]
@@ -400,7 +413,10 @@ class Trainer:
         self.game_seq = ck.get("game_seq", 0)
         for side, key in ((RED, "red"), (BLACK, "black")):
             self.agents[side].net.load_state_dict(ck[key]["net"])
-            self.agents[side].opt.load_state_dict(ck[key]["opt"])
+            if "opt" in ck[key]:
+                self.agents[side].opt.load_state_dict(ck[key]["opt"])
+            else:   # 精简存档（绿色版）不带优化器状态：新 Adam 没有动量统计，先预热一段
+                self.cfg["warmup_left"] = max(self.cfg.get("warmup_left", 0), self.cfg.get("grow_warmup", 0))
         lp = os.path.join(self.run_dir, "log.json")
         if os.path.exists(lp):
             with open(lp) as f:

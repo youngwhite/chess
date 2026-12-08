@@ -19,7 +19,7 @@ import torch
 
 from archive import compact_moves
 from mcts import SelfPlay
-from model import Net
+from model import Net, net_from_state
 from xiangqi import BLACK, RED
 
 C = math.log(10) / 400
@@ -39,14 +39,10 @@ def save_pair(path, red_sd, black_sd, iteration):
     os.replace(tmp, path)
 
 
-def load_pair(path, cfg):
+def load_pair(path, cfg=None):
+    """读取快照；网络结构从权重里推断（渐进式扩网络后，不同阶段的快照大小不同）。"""
     ck = torch.load(path, map_location="cpu")
-    nets = {}
-    for side, key in ((RED, "red"), (BLACK, "black")):
-        net = make_net(cfg)
-        net.load_state_dict({k: v.float() for k, v in ck[key].items()})
-        nets[side] = net.eval()
-    return nets
+    return {side: net_from_state(ck[key]).eval() for side, key in ((RED, "red"), (BLACK, "black"))}
 
 
 def play_match(net_red, net_black, n, cfg, run_ev=None, stop_ev=None):
@@ -206,9 +202,34 @@ class Ladder:
     def add_snapshot(self, it, red_sd, black_sd):
         """保存快照并返回要下的对战任务。"""
         self.ensure_anchor()
-        have = [k for k in self.available() if k < it]
         save_pair(self.snap_path(it), red_sd, black_sd, it)
         self.snaps[it] = True
+        picks = self._pick_opponents(it)
+        self.thin(keep=set(picks) | {it})
+        self.save()
+        return self._make_jobs(it, picks)
+
+    def unplayed(self):
+        """有快照文件、但一局天梯都没下过的轮次（对战任务只在内存队列里，重启会丢）。"""
+        played = {r[0] for r in self.records} | {r[1] for r in self.records}
+        return [k for k in self.available() if k > 0 and k not in played]
+
+    def backfill(self, every):
+        """给没下过的快照补发对战任务；只补轮次是 every 整数倍的，和当前测评间隔对齐。"""
+        jobs = []
+        for it in self.unplayed():
+            if it % every == 0:
+                jobs += self._make_jobs(it, self._pick_opponents(it))
+        return jobs
+
+    def _make_jobs(self, it, picks):
+        jobs = [{"a": it, "b": j, "a_path": self.snap_path(it), "b_path": self.snap_path(j),
+                 "games": self.cfg["elo_games"], "sims": self.cfg["elo_sims"], "time": time.time()} for j in picks]
+        self.pending += len(jobs)
+        return jobs
+
+    def _pick_opponents(self, it):
+        have = [k for k in self.available() if k < it]
         picks = []
         if have:
             picks.append(have[-1])
@@ -217,13 +238,7 @@ class Ladder:
             older = [k for k in have if k not in picks]
             if older:   # 再加一个更早的对手，拉开分差、校准整条曲线
                 picks.append(random.choice(older))
-        picks = list(dict.fromkeys(picks))[: self.cfg["elo_opponents"]]
-        self.thin(keep=set(picks) | {it})
-        self.save()
-        jobs = [{"a": it, "b": j, "a_path": self.snap_path(it), "b_path": self.snap_path(j),
-                 "games": self.cfg["elo_games"], "sims": self.cfg["elo_sims"], "time": time.time()} for j in picks]
-        self.pending += len(jobs)
-        return jobs
+        return list(dict.fromkeys(picks))[: self.cfg["elo_opponents"]]
 
     def thin(self, keep):
         """elo_pool > 0 时，快照文件太多就删掉与前一个间隔最小的。默认 0 = 全部永久保留。"""
@@ -261,6 +276,22 @@ class Ladder:
         iters = set(self.snaps) | {r[0] for r in self.records} | {r[1] for r in self.records}
         played = {r[0] for r in self.records} | {r[1] for r in self.records}
         self.ratings, self.adv = fit_ratings(self.records, [k for k in iters if k in played or k == 0])
+
+    def progress(self, it, window):
+        """第 it 轮快照比约 window 轮之前的快照涨了多少（红黑两方等级分取平均）。
+
+        返回 {"latest", "ref", "gain", "err"}；err 是两者误差合成的一个标准误。没有可比的旧快照时返回 None。
+        """
+        if it not in self.ratings:
+            return None
+        refs = [k for k in self.ratings if k <= it - window]
+        if not refs:
+            return None
+        ref = max(refs)
+        a, b = self.ratings[it], self.ratings[ref]
+        gain = (a[0] + a[2]) / 2 - (b[0] + b[2]) / 2
+        err = math.sqrt((a[1] ** 2 + a[3] ** 2) / 4 + (b[1] ** 2 + b[3] ** 2) / 4)
+        return {"latest": it, "ref": ref, "gain": gain, "err": err}
 
     def latest(self):
         if len(self.ratings) < 2:

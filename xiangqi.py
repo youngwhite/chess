@@ -17,6 +17,22 @@ NAMES = {1: "帥", 2: "仕", 3: "相", 4: "傌", 5: "俥", 6: "炮", 7: "兵",
 CN_NUM = "一二三四五六七八九"
 PIECE_VALUE = {K: 0.0, A: 2.0, B: 2.0, N: 4.0, R: 9.0, C: 4.5, P: 1.0}
 
+# 重复局面判定用的 Zobrist 哈希：每个(格子, 棋子)一个随机 64 位数，轮到黑走再异或一个
+import random as _random
+_zr = _random.Random(20261206)
+ZOBRIST = [[_zr.getrandbits(64) for _ in range(15)] for _ in range(90)]   # 下标 piece + 7
+Z_SIDE = _zr.getrandbits(64)
+REPEAT_LIMIT = 3   # 同一局面（同一方走）不许第 3 次出现：会造成第 3 次重复的着法不合法
+
+
+def board_hash(board, side):
+    h = 0 if side == 1 else Z_SIDE
+    for sq, p in enumerate(board):
+        if p:
+            h ^= ZOBRIST[sq][p + 7]
+    return h
+
+
 ORTH = ((1, 0), (-1, 0), (0, 1), (0, -1))
 DIAG = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 # 马走日：(位移), (马腿相对马的位置)
@@ -166,6 +182,9 @@ class Game:
         self.kings = {RED: self.board.index(K), BLACK: self.board.index(-K)}
         self.moves = []
         self._legal = None
+        # 上次吃子以来每个局面的哈希，和“走到这个局面的那步是否将军”（吃子后之前的局面不可能再出现，清空）
+        self.keys = [board_hash(self.board, self.side)]
+        self.chk = [self.in_check()]
 
     def copy(self, keep_moves=False):
         g = Game.__new__(Game)
@@ -178,6 +197,8 @@ class Game:
         g.kings = dict(self.kings)
         g.moves = self.moves[:] if keep_moves else []
         g._legal = self._legal
+        g.keys = self.keys[:]
+        g.chk = self.chk[:]
         return g
 
     def in_check(self, side=None):
@@ -197,8 +218,27 @@ class Game:
             if not is_attacked(board, ksq, -side):
                 res.append(m)
             board[fr], board[to] = p, cap
+        res = self._no_third_repeat(res)
         self._legal = res
         return res
+
+    def _no_third_repeat(self, moves):
+        """禁止第三次重复：走完会让同一局面（同一方走）第 REPEAT_LIMIT 次出现的着法不合法，必须变着。
+        万一所有着法都会造成重复，就不禁（走完由 repetition() 判：长将判负，否则判和）。"""
+        keys = self.keys
+        if len(keys) < 4:
+            return moves
+        board, h0, need = self.board, keys[-1] ^ Z_SIDE, REPEAT_LIMIT - 1
+        out = []
+        for m in moves:
+            fr, to = divmod(m, 90)
+            if board[to]:                  # 吃子后的局面以前不可能出现过
+                out.append(m)
+                continue
+            p = board[fr]
+            if keys.count(h0 ^ ZOBRIST[fr][p + 7] ^ ZOBRIST[to][p + 7]) < need:
+                out.append(m)
+        return out or moves
 
     def push(self, m):
         fr, to = divmod(m, 90)
@@ -206,17 +246,54 @@ class Game:
         self.board[to], self.board[fr] = p, 0
         if p == self.side * K:
             self.kings[self.side] = to
+        h = self.keys[-1] ^ ZOBRIST[fr][p + 7] ^ ZOBRIST[to][p + 7] ^ Z_SIDE
+        if cap:
+            h ^= ZOBRIST[to][cap + 7]
         self.side = -self.side
         self.ply += 1
         self.no_capture = 0 if cap else self.no_capture + 1
         self.moves.append(m)
         self._legal = None
+        chk = is_attacked(self.board, self.kings[self.side], -self.side)
+        if cap:
+            self.keys, self.chk = [h], [chk]
+        else:
+            self.keys.append(h)
+            self.chk.append(chk)
         return cap
+
+    def repetition(self):
+        """同一局面（同一方走）第 REPEAT_LIMIT 次出现时判定，返回 (winner, reason)；否则 None。
+        正常情况下第三次重复的着法已经被 legal_moves 禁掉了，只有所有着法都会重复时才会走到这里。
+        看最近一次重复的那个循环：一方每步都在将军、另一方不是 → 长将方判负；否则判和。
+        （只管长将；长捉等更细的规则没有实现，按和棋处理。）"""
+        keys, n = self.keys, len(self.keys)
+        if n < 5:
+            return None
+        h, seen, prev = keys[-1], 1, None
+        for j in range(n - 3, -1, -2):   # 同一方走的局面隔两步出现
+            if keys[j] == h:
+                seen += 1
+                prev = j if prev is None else prev
+        if seen < REPEAT_LIMIT:
+            return None
+        allchk = {RED: True, BLACK: True}
+        for i in range(prev + 1, n):     # 循环里的每一步：走到局面 i 的是局面 i 走子方的对手
+            mover = self.side if (n - 1 - i) % 2 else -self.side
+            if not self.chk[i]:
+                allchk[mover] = False
+        if allchk[RED] != allchk[BLACK]:
+            loser = RED if allchk[RED] else BLACK
+            return -loser, "长将判负"
+        return 0, "重复局面"
 
     def status(self):
         """返回 (done, winner, reason)。winner: 1 红胜, -1 黑胜, 0 和。"""
         if not self.legal_moves():
             return True, -self.side, ("将死" if self.in_check() else "困毙")
+        rep = self.repetition()
+        if rep:
+            return True, rep[0], rep[1]
         if self.ply >= self.max_plies:
             return True, 0, "超步数"
         if self.no_capture >= self.no_capture_limit:

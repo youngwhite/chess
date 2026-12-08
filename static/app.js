@@ -216,6 +216,8 @@ function drawPosition() {
 const sound = { on: true, ctx: null };
 
 // ---------------------------------------------------------------- 游戏设置（保存在本浏览器）
+// 终局方式（和 xiangqi.Game.status 的 reason 对应）
+const END_REASONS = ["将死", "困毙", "长将判负", "超步数", "无吃子", "重复局面"];
 const DEFAULT_PREFS = { pieceStyle: "contrast", sfxSource: "wood", sound: true, voice: true, volume: 100, arrows: true, speed: 600, side: 1, sims: 200, train: true };
 const prefs = (() => {
   let saved = {};
@@ -849,10 +851,13 @@ function playMoveSound(mv, g = st.game) {
   const ctx = audioCtx();
   if (!ctx || ctx.state !== "running") return;   // 页面还没被点击过：浏览器不允许出声
   if (!sound.bus) sound.bus = makeBus(ctx);
-  const t = ctx.currentTime + 0.01;
+  // 排队：AI 回棋往往只要零点几秒，紧跟在你的落子声后面会叠成一声（AI 吃子就像没声音），
+  // 所以上一声还没放完时，这一声往后挪到它之后再响
+  const now = ctx.currentTime + 0.01;
+  const t = Math.min(Math.max(now, sound.nextAt || 0), now + 0.4);   // 最多往后挪 0.4 秒，连走很快时不越排越晚
   // 落子 / 吃子：有录音用录音，没有就用内置音效
-  if (mv.cap) sfxCapture(ctx, t, sound.bus);
-  else sfxMove(ctx, t, sound.bus);
+  const dur = mv.cap ? sfxCapture(ctx, t, sound.bus) : sfxMove(ctx, t, sound.bus);
+  sound.nextAt = t + Math.min(0.45, Math.max(0.25, dur || 0.3));
   const after = 0.12;
   const isLast = g && g.moves && g.moves.length && g.moves[g.moves.length - 1] === mv;
   const mate = mv.mate || (isLast && (g.reason === "将死" || g.reason === "困毙"));
@@ -1138,8 +1143,8 @@ function initCharts() {
     { label: "吃子次数/盘", borderColor: C_ORANGE, yAxisID: "y1" },
   ], { scales: { y1: { position: "right", grid: { display: false } } } });
   charts.reason = new Chart($("#chReason"), {
-    type: "bar", data: { labels: [], datasets: ["将死", "困毙", "超步数", "无吃子"].map((r, i) => ({
-      label: r, data: [], backgroundColor: [C_RED, C_ORANGE, C_DRAW, "#d9cbb5"][i], stack: "s" })) },
+    type: "bar", data: { labels: [], datasets: END_REASONS.map((r, i) => ({
+      label: r, data: [], backgroundColor: [C_RED, C_ORANGE, "#8e5ea2", C_DRAW, "#d9cbb5", "#9fb7c9"][i], stack: "s" })) },
     options: { animation: false, maintainAspectRatio: false, plugins: { legend: { labels: { boxWidth: 12, font: {} } } },
       scales: { x: { stacked: true, ticks: { maxTicksLimit: 8 } }, y: { stacked: true, max: 1, ticks: { callback: v => v * 100 + "%" } } } },
   });
@@ -1165,7 +1170,7 @@ function renderCurves() {
   const groups = [];
   for (let i = 0; i < h.length; i += 5) groups.push(h.slice(i, i + 5));
   charts.reason.data.labels = groups.map(g => g[0].iter);
-  ["将死", "困毙", "超步数", "无吃子"].forEach((r, k) => {
+  END_REASONS.forEach((r, k) => {
     charts.reason.data.datasets[k].data = groups.map(g => {
       const tot = g.reduce((s, x) => s + Object.values(x.reasons).reduce((a, b) => a + b, 0), 0);
       return g.reduce((s, x) => s + (x.reasons[r] || 0), 0) / tot;
@@ -1316,6 +1321,7 @@ async function poll() {
 }
 
 // ---------------------------------------------------------------- 赢棋：草书“胜”盖住棋盘
+// “弃局”是旧存档里认输的写法
 const WIN_SEAL = { "认输": "对手认输", "弃局": "对手认输", "将死": "一步绝杀", "困毙": "困毙取胜", "议和": "" };
 function showVictory(reason, sub) {
   $("#vSeal").textContent = WIN_SEAL[reason] || reason || "获胜";
@@ -1332,7 +1338,7 @@ function applyPlayState(ps, aiJustMoved = false) {
   if (!ps.active) return;
   const prev = st.play;
   if (prev && prev.game && prev.game.gid === ps.game.gid && !prev.finished && ps.finished && ps.winner === ps.human_side) {
-    showVictory(ps.reason, ps.reason === "弃局" ? "AI 认输了" : `你执${ps.human_side === RED ? "红" : "黑"}战胜了 ${AI_NAME[-ps.human_side]}`);
+    showVictory(ps.reason, (ps.reason === "认输" || ps.reason === "弃局") ? "AI 认输了" : `你执${ps.human_side === RED ? "红" : "黑"}战胜了 ${AI_NAME[-ps.human_side]}`);
   }
   if (!ps.finished) hideVictory();
   st.play = ps;
@@ -1536,7 +1542,7 @@ async function playPost(path, body = {}) {
   return api(path, { method: "POST", body: JSON.stringify(body) });
 }
 
-// 棋盘下方的对局操作栏：对局中是 悔棋 / 提和 / 弃局，结束后显示结果；新对局 / 返回 一直在
+// 棋盘下方的对局操作栏：对局中是 悔棋 / 提和 / 认输，结束后显示结果；新对局 / 返回 一直在
 function renderPlayBar() {
   const ps = st.play;
   const on = (st.mode === "play" && ps) || st.thinking;
@@ -1781,7 +1787,7 @@ function bind() {
   $("#playResume").onclick = async () => enterPlay(await api("/api/play"));
   $("#btnUndo").onclick = async () => applyPlayState(await playPost("/api/play/undo"));
   $("#btnResign").onclick = async () => {
-    if (!confirm("确定弃局？这盘棋会记为你输。")) return;
+    if (!confirm("确定认输？这盘棋会记为你输。")) return;
     applyPlayState(await playPost("/api/play/resign"));
   };
   $("#btnDraw").onclick = async () => {
